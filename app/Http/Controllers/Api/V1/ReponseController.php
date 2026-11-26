@@ -53,16 +53,22 @@ class ReponseController extends Controller
         // Transaction : la réponse et la mise à jour du ménage sont enregistrées
         // ensemble, ou pas du tout.
         $reponse = DB::transaction(function () use ($donnees, $request) {
-            $reponse = ReponseQuestionnaire::updateOrCreate(
+            $reponse = ReponseQuestionnaire::firstOrNew(
                 [
                     'menage_id' => $donnees['menage_id'],
-                    // 'parcelle_id' => $donnees['parcelle_id'] ?? null,
                     'question_id' => $donnees['question_id'],
-                ],
-                [
-                    'valeur' => $this->normaliserValeur($donnees['valeur']),
                 ]
             );
+
+            if (! $reponse->exists) {
+                $reponse->enqueteur_id = $this->enqueteurPourNouveauTravail(
+                    $request,
+                    (int) $donnees['menage_id']
+                );
+            }
+
+            $reponse->valeur = $this->normaliserValeur($donnees['valeur']);
+            $reponse->save();
 
             $this->mettreAJourMenage((int) $donnees['menage_id'], $request->user());
 
@@ -91,7 +97,6 @@ class ReponseController extends Controller
         $donnees = $request->validate([
             'reponses' => ['required', 'array', 'min:1'],
             'reponses.*.menage_id' => ['nullable'],
-            // 'reponses.*.parcelle_id' => ['nullable', 'exists:parcelles,id'],
             'reponses.*.question_id' => ['required', 'exists:questions,id'],
             'reponses.*.valeur' => ['required'],
         ]);
@@ -121,18 +126,24 @@ class ReponseController extends Controller
 
         $enregistrees = DB::transaction(function () use ($donnees, $request) {
             // 1) Enregistrer toutes les réponses.
-            $reponses = collect($donnees['reponses'])->map(
-                fn (array $reponse) => ReponseQuestionnaire::updateOrCreate(
-                    [
-                        'menage_id' => $reponse['menage_id'],
-                        // 'parcelle_id' => $reponse['parcelle_id'] ?? null,
-                        'question_id' => $reponse['question_id'],
-                    ],
-                    [
-                        'valeur' => $this->normaliserValeur($reponse['valeur']),
-                    ]
-                )
-            );
+            $reponses = collect($donnees['reponses'])->map(function (array $reponse) use ($request) {
+                $modele = ReponseQuestionnaire::firstOrNew([
+                    'menage_id' => $reponse['menage_id'],
+                    'question_id' => $reponse['question_id'],
+                ]);
+
+                if (! $modele->exists) {
+                    $modele->enqueteur_id = $this->enqueteurPourNouveauTravail(
+                        $request,
+                        (int) $reponse['menage_id']
+                    );
+                }
+
+                $modele->valeur = $this->normaliserValeur($reponse['valeur']);
+                $modele->save();
+
+                return $modele;
+            });
 
             // 2) Mettre à jour chaque ménage concerné UNE seule fois
             //    (et non une fois par réponse), après l'enregistrement des réponses,
@@ -200,6 +211,19 @@ class ReponseController extends Controller
         $menage->update($champs);
 
         $menage->verifierStatutTermine();
+    }
+
+    private function enqueteurPourNouveauTravail(
+        Request $request,
+        int $menageId
+    ): ?int {
+        if ($request->user()?->role === 'enqueteur') {
+            return $request->user()->id;
+        }
+
+        return Menage::withoutGlobalScopes()
+            ->whereKey($menageId)
+            ->value('enqueteur_id');
     }
 
     /**

@@ -109,6 +109,11 @@ class SyncController extends Controller
 
                 $parcelle = Parcelle::create([
                     'menage_id' => $menageId,
+                    'enqueteur_id' => $utilisateur->role === 'enqueteur'
+                        ? $utilisateur->id
+                        : Menage::withoutGlobalScopes()
+                            ->whereKey($menageId)
+                            ->value('enqueteur_id'),
                     'nombre_pieds' => $p['nombre_pieds'] ?? null,
                     'annee_mise_en_place' => $p['annee_mise_en_place'] ?? null,
                     'etat_verger' => $p['etat_verger'] ?? null,
@@ -135,8 +140,15 @@ class SyncController extends Controller
                 }
 
                 $reponse = ReponseQuestionnaire::updateOrCreate(
-                    ['menage_id' => $menageId, 'parcelle_id' => $parcelleId, 'question_id' => $r['question_id']],
-                    ['valeur' => $r['valeur']]
+                    ['menage_id' => $menageId, 'question_id' => $r['question_id']],
+                    [
+                        'valeur' => $r['valeur'],
+                        'enqueteur_id' => $utilisateur->role === 'enqueteur'
+                            ? $utilisateur->id
+                            : Menage::withoutGlobalScopes()
+                                ->whereKey($menageId)
+                                ->value('enqueteur_id'),
+                    ]
                 );
 
                 $this->journaliser($reponse, $utilisateur, $donnees['device_id'] ?? null, $r);

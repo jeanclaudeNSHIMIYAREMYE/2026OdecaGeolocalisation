@@ -45,7 +45,7 @@ class SuiviMenagesExportController extends Controller
 
             fputcsv($sortie, [
                 'Code ménage', 'Origine', 'A répondu au questionnaire', 'Statut',
-                'Chef de ménage', 'Province', 'Commune', 'Zone', 'Colline', 'Enquêteur',
+                'Caféiculteurs', 'Province', 'Commune', 'Zone', 'Colline', 'Enquêteur',
             ]);
 
             foreach ($menages as $menage) {
@@ -73,7 +73,7 @@ class SuiviMenagesExportController extends Controller
 
         $entetes = [
             'Code ménage', 'Origine', 'A répondu au questionnaire', 'Statut',
-            'Chef de ménage', 'Province', 'Commune', 'Zone', 'Colline', 'Enquêteur',
+            'Caféiculteurs', 'Province', 'Commune', 'Zone', 'Colline', 'Enquêteur',
         ];
 
         $classeur = new \PhpOffice\PhpSpreadsheet\Spreadsheet;

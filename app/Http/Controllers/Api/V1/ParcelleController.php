@@ -100,6 +100,10 @@ class ParcelleController extends Controller
                 /*
                  * Créer la parcelle.
                  */
+                $data['enqueteur_id'] = $request->user()?->role === 'enqueteur'
+                    ? $request->user()->id
+                    : $menageVerrouille->enqueteur_id;
+
                 $nouvelleParcelle = $menageVerrouille
                     ->parcelles()
                     ->create($data);
@@ -111,7 +115,7 @@ class ParcelleController extends Controller
                     'date_derniere_activite' => now(),
                 ];
 
-                if ($request->user()) {
+                if ($request->user()?->role === 'enqueteur') {
                     $champsMenage['enqueteur_id'] =
                         $request->user()->id;
                 }
@@ -213,11 +217,11 @@ class ParcelleController extends Controller
                  * Vérifier la limite en excluant
                  * la parcelle actuellement modifiée.
                  */
-                $this->verifierLimiteParcelle(
+                /* $this->verifierLimiteParcelle(
                     $menageVerrouille,
                     $type,
                     (int) $parcelleVerrouillee->id
-                );
+                ); */
 
                 /*
                  * Enregistrer une nouvelle photo si elle existe.
@@ -246,7 +250,7 @@ class ParcelleController extends Controller
                     'date_derniere_activite' => now(),
                 ];
 
-                if ($request->user()) {
+                if ($request->user()?->role === 'enqueteur') {
                     $champsMenage['enqueteur_id'] =
                         $request->user()->id;
                 }

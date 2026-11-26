@@ -19,6 +19,7 @@ class Parcelle extends Model
 
     protected $fillable = [
         'menage_id',
+        'enqueteur_id',
 
         // Caractéristiques
         'nombre_pieds',
@@ -54,6 +55,11 @@ class Parcelle extends Model
     public function menage(): BelongsTo
     {
         return $this->belongsTo(Menage::class);
+    }
+
+    public function enqueteur(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'enqueteur_id');
     }
 
     public function reponses(): HasMany

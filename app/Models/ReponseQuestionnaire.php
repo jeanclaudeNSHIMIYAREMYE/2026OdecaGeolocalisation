@@ -20,7 +20,7 @@ class ReponseQuestionnaire extends Model
 
     protected $fillable = [
         'menage_id',
-        //'parcelle_id',
+        'enqueteur_id',
         'question_id',
         'valeur',
     ];
@@ -32,6 +32,11 @@ class ReponseQuestionnaire extends Model
     public function menage(): BelongsTo
     {
         return $this->belongsTo(Menage::class);
+    }
+
+    public function enqueteur(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'enqueteur_id');
     }
 
     public function parcelle(): BelongsTo

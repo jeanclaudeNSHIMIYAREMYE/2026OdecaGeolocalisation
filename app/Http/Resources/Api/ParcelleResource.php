@@ -14,6 +14,7 @@ class ParcelleResource extends JsonResource
             'id' => $this->id,
 
             'menage_id' => $this->menage_id,
+            'enqueteur_id' => $this->enqueteur_id,
 
             /*
              * Caractéristiques

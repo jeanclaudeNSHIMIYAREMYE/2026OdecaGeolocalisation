@@ -347,6 +347,9 @@ class SyncPushController extends Controller
 
                     $donnees = [
                         'menage_id' => $menage->id,
+                        'enqueteur_id' => $user->role === 'enqueteur'
+                            ? $user->id
+                            : $menage->enqueteur_id,
                         'nombre_pieds' => $p['nombre_pieds'] ?? null,
                         'annee_mise_en_place' =>
                             $p['annee_mise_en_place'] ?? null,
@@ -475,6 +478,9 @@ class SyncPushController extends Controller
                         ],
                         [
                             'valeur' => $valeur,
+                            'enqueteur_id' => $user->role === 'enqueteur'
+                                ? $user->id
+                                : $menage->enqueteur_id,
                         ]
                     );
 

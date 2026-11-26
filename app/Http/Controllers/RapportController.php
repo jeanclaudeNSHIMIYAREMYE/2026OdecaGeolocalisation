@@ -117,6 +117,59 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
     }
 
     /**
+     * Résout le superviseur affecté à chaque colline.
+     * Priorité : superviseur communal affecté à la colline, superviseur
+     * communal couvrant la commune, puis superviseur provincial et national.
+     */
+    private function superviseursParColline(?array $collineIds = null): array
+    {
+        $collines = Colline::query()
+            ->with('zone.commune')
+            ->when($collineIds !== null, fn ($query) => $query->whereIn('id', $collineIds))
+            ->get(['id', 'zone_id'])
+            ->keyBy('id');
+
+        $superviseurs = User::query()
+            ->whereIn('role', [
+                'superviseur_national',
+                'superviseur_provincial',
+                'superviseur_communal',
+            ])
+            ->with(['collines:id', 'communes:id'])
+            ->orderBy('name')
+            ->get(['id', 'name', 'role', 'province_id']);
+
+        $resultat = [];
+
+        foreach ($collines as $colline) {
+            $communeId = $colline->zone?->commune?->id;
+            $provinceId = $colline->zone?->commune?->province_id;
+
+            $superviseur = $superviseurs->first(function (User $user) use ($colline, $communeId) {
+                return $user->role === 'superviseur_communal'
+                    && ($user->collines->contains('id', $colline->id)
+                        || ($communeId && $user->communes->contains('id', $communeId)));
+            });
+
+            $superviseur ??= $superviseurs->first(
+                fn (User $user) => $user->role === 'superviseur_provincial'
+                    && $provinceId
+                    && (int) $user->province_id === (int) $provinceId
+            );
+
+            $superviseur ??= $superviseurs->first(
+                fn (User $user) => $user->role === 'superviseur_national'
+            );
+
+            $resultat[$colline->id] = $superviseur
+                ? ['id' => $superviseur->id, 'name' => $superviseur->name]
+                : ['id' => null, 'name' => 'Non affecté'];
+        }
+
+        return $resultat;
+    }
+
+    /**
      * Construit la requête des parcelles géolocalisées selon les filtres
      * du module Rapports : province, enquêteur + intervalle de dates
      * (date de géolocalisation = date de création de la parcelle, faute
@@ -135,6 +188,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
             ->select([
                 'id',
                 'menage_id',
+                'enqueteur_id',
                 'nombre_pieds',
                 'annee_mise_en_place',
                 'etat_verger',
@@ -152,12 +206,13 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
                     ->orWhereNotNull('polygone');
             })
             ->with([
-                'menage:id,code_menage,type_menage,nom_chef_menage,prenom_chef_menage,cni,telephone,colline_id,enqueteur_id',
+                'menage:id,code_menage,type_menage,source,nom_chef_menage,prenom_chef_menage,cni,telephone,colline_id,enqueteur_id',
                 'menage.colline:id,nom,zone_id',
                 'menage.colline.zone:id,nom,commune_id',
                 'menage.colline.zone.commune:id,nom,province_id',
                 'menage.colline.zone.commune.province:id,nom',
                 'menage.enqueteur:id,name',
+                'enqueteur:id,name',
             ])
             ->when($filtres['colline_id'] ?? null, fn($q, $v) => $q->whereHas(
                 'menage',
@@ -175,10 +230,13 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
                 'menage.colline.zone.commune',
                 fn($q) => $q->where('province_id', $v)
             ))
-            ->when($filtres['enqueteur_id'] ?? null, fn($q, $v) => $q->whereHas(
-                'menage',
-                fn($q) => $q->where('enqueteur_id', $v)
-            ))
+            ->when($filtres['enqueteur_id'] ?? null, fn($q, $v) => $q->where(function ($q) use ($v) {
+                $q->where('enqueteur_id', $v)
+                    ->orWhere(function ($legacy) use ($v) {
+                        $legacy->whereNull('enqueteur_id')
+                            ->whereHas('menage', fn ($menage) => $menage->where('enqueteur_id', $v));
+                    });
+            }))
             ->when($filtres['date_debut'] ?? null, fn($q, $v) => $q->whereDate('parcelles.created_at', '>=', $v))
             ->when($filtres['date_fin'] ?? null, fn($q, $v) => $q->whereDate('parcelles.created_at', '<=', $v))
             ->when($filtres['menage'] ?? null, fn($q, $v) => $q->whereHas(
@@ -328,7 +386,8 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
                 'nom_chef_menage' => trim($parcelle->menage->prenom_chef_menage . ' ' . $parcelle->menage->nom_chef_menage),
                 'province' => $parcelle->menage->colline?->zone?->commune?->province?->nom,
                 'commune' => $parcelle->menage->colline?->zone?->commune?->nom,
-                'enqueteur' => $parcelle->menage->enqueteur?->name,
+                'enqueteur' => $parcelle->enqueteur?->name
+                    ?? $parcelle->menage->enqueteur?->name,
             ];
         })->filter()->values();
 
@@ -366,8 +425,8 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
             $collineSelectionnee = $geographie['collines']->firstWhere('id', (int) $collineId);
 
             $statsParEnqueteurId = $parcelles
-                ->filter(fn($p) => $p->menage->enqueteur_id !== null)
-                ->groupBy(fn($p) => $p->menage->enqueteur_id)
+                ->filter(fn($p) => ($p->enqueteur_id ?? $p->menage->enqueteur_id) !== null)
+                ->groupBy(fn($p) => $p->enqueteur_id ?? $p->menage->enqueteur_id)
                 ->map(fn($groupe) => [
                     'menages' => $groupe->pluck('menage_id')->unique()->count(),
                     'parcelles' => $groupe->count(),
@@ -435,7 +494,11 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
      */
     public function xlsx(Request $request)
     {
+        set_time_limit(180);
+
         $parcelles = $this->parcellesFiltrees($request)->get();
+        $collineIds = $parcelles->pluck('menage.colline_id')->filter()->unique()->map(fn ($id) => (int) $id)->values()->all();
+        $superviseursParColline = $this->superviseursParColline($collineIds);
 
         $classeur = new \PhpOffice\PhpSpreadsheet\Spreadsheet;
 
@@ -445,8 +508,8 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
 
         $entetes = [
             'Code ménage',
-            'Chef de ménage',
-            'Type de ménage',
+            'Caféiculteurs',
+            'Type de caféiculteur',
             'CNI',
             'Téléphone',
             'Province',
@@ -455,6 +518,8 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
             'Colline',
             'ID enquêteur',
             'Nom enquêteur',
+            'ID superviseur',
+            'Nom superviseur',
             'Latitude',
             'Longitude',
             'Altitude',
@@ -466,6 +531,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
             'Nombre de pieds',
             'État du verger',
             'Type',
+            'Type de parcelle',
             'Année mise en place',
             'Pièce justificative',
             'Notes',
@@ -479,6 +545,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
             $polygone = $parcelle->polygone;
             $estPolygone = is_array($polygone) && count($polygone) >= 3;
             $superficieHa = $this->superficieHectares($polygone);
+            $superviseur = $superviseursParColline[$menage->colline_id] ?? ['id' => null, 'name' => 'Non affecté'];
 
             $feuilleDonnees->fromArray([
                 $menage->code_menage,
@@ -490,8 +557,10 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
                 $menage->colline?->zone?->commune?->nom,
                 $menage->colline?->zone?->nom,
                 $menage->colline?->nom,
-                $menage->enqueteur_id,
-                $menage->enqueteur?->name ?? 'Non affecté',
+                $parcelle->enqueteur_id ?? $menage->enqueteur_id,
+                $parcelle->enqueteur?->name ?? $menage->enqueteur?->name ?? 'Non affecté',
+                $superviseur['id'],
+                $superviseur['name'],
                 $estPolygone ? null : ((float) $parcelle->latitude),
                 $estPolygone ? null : ((float) $parcelle->longitude),
                 $this->altitudeParcelle($parcelle),
@@ -507,6 +576,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
                 $parcelle->nombre_pieds,
                 $parcelle->etat_verger,
                 $parcelle->type,
+                $parcelle->type_parcelle,
                 $parcelle->annee_mise_en_place,
                 $parcelle->piece_justificative,
                 $parcelle->notes,
@@ -516,22 +586,25 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
         }
 
         $derniereLigne = $ligne - 1;
-        $feuilleDonnees->getStyle('A1:Z1')->applyFromArray([
+        $feuilleDonnees->getStyle('A1:AC1')->applyFromArray([
             'font' => ['bold' => true, 'color' => ['rgb' => 'FFFFFF']],
             'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => 'CE1126']],
         ]);
         if ($derniereLigne >= 1) {
-            $feuilleDonnees->setAutoFilter("A1:Z{$derniereLigne}");
+            $feuilleDonnees->setAutoFilter("A1:AC{$derniereLigne}");
         }
         $feuilleDonnees->freezePane('A2');
         foreach (range('A', 'Z') as $colonne) {
+            $feuilleDonnees->getColumnDimension($colonne)->setAutoSize(true);
+        }
+        foreach (['AA', 'AB', 'AC'] as $colonne) {
             $feuilleDonnees->getColumnDimension($colonne)->setAutoSize(true);
         }
 
         // --- Feuille 2 : synthèse par province ---
         $feuilleSynthese = $classeur->createSheet();
         $feuilleSynthese->setTitle('Synthèse par province');
-        $feuilleSynthese->fromArray(['Province', 'Nombre de parcelles', 'Nombre de ménages', 'Total pieds de café', 'Superficie totale (ha)'], null, 'A1');
+        $feuilleSynthese->fromArray(['Province', 'Nombre de parcelles', 'Nombre de Caféiculteurs', 'Total pieds de café', 'Superficie totale (ha)'], null, 'A1');
 
         $parProvince = $parcelles->groupBy(fn($p) => $p->menage->colline?->zone?->commune?->province?->nom ?? 'Non renseigné');
         $ligne = 2;
@@ -557,23 +630,41 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
         $feuilleEnqueteurs = $classeur->createSheet();
         $feuilleEnqueteurs->setTitle('Synthèse par enquêteur');
         $feuilleEnqueteurs->fromArray([
+            'Nom superviseur',
+            "Jours d'activite",
+            'Moyenne parcelles / jour',
+            'Pré-enregistrés',
+            'Terrain',
             'Enquêteur ID',
             'Nom de l’enquêteur',
             'Nombre de parcelles',
-            'Nombre de ménages',
+            'Nombre de Caféiculteurs',
             'Total pieds de café',
             'Superficie totale (ha)',
         ], null, 'A1');
 
         $parEnqueteur = $parcelles->groupBy(
-            fn ($p) => $p->menage->enqueteur_id ?? 0
+            fn ($p) => $p->enqueteur_id ?? $p->menage->enqueteur_id ?? 0
         );
         $ligne = 2;
 
         foreach ($parEnqueteur as $enqueteurId => $groupe) {
-            $enqueteur = $groupe->first()->menage->enqueteur;
+            $enqueteur = $groupe->first()->enqueteur
+                ?? $groupe->first()->menage->enqueteur;
+            $superviseurs = $groupe
+                ->map(fn ($p) => $superviseursParColline[$p->menage->colline_id]['name'] ?? 'Non affecté')
+                ->unique()
+                ->values()
+                ->implode(', ');
 
             $feuilleEnqueteurs->fromArray([
+                $superviseurs,
+                $groupe->pluck('created_at')->filter()->map(fn ($date) => $date->format('Y-m-d'))->unique()->count(),
+                $groupe->pluck('created_at')->filter()->map(fn ($date) => $date->format('Y-m-d'))->unique()->count() > 0
+                    ? round($groupe->count() / $groupe->pluck('created_at')->filter()->map(fn ($date) => $date->format('Y-m-d'))->unique()->count(), 2)
+                    : 0,
+                $groupe->filter(fn ($p) => $p->menage->source === 'pre_enregistre')->pluck('menage_id')->unique()->count(),
+                $groupe->filter(fn ($p) => $p->menage->source === 'terrain')->pluck('menage_id')->unique()->count(),
                 $enqueteurId ?: null,
                 $enqueteur?->name ?? 'Non affecté',
                 $groupe->count(),
@@ -584,11 +675,11 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
             $ligne++;
         }
 
-        $feuilleEnqueteurs->getStyle('A1:F1')->applyFromArray([
+        $feuilleEnqueteurs->getStyle('A1:K1')->applyFromArray([
             'font' => ['bold' => true, 'color' => ['rgb' => 'FFFFFF']],
             'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => 'CE1126']],
         ]);
-        foreach (range('A', 'F') as $colonne) {
+        foreach (range('A', 'K') as $colonne) {
             $feuilleEnqueteurs->getColumnDimension($colonne)->setAutoSize(true);
         }
 
@@ -609,18 +700,22 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
      */
     public function csv(Request $request)
     {
+        set_time_limit(180);
+
         $parcelles = $this->parcellesFiltrees($request)->get();
+        $collineIds = $parcelles->pluck('menage.colline_id')->filter()->unique()->map(fn ($id) => (int) $id)->values()->all();
+        $superviseursParColline = $this->superviseursParColline($collineIds);
 
         $nomFichier = 'donnees_brutes_' . now()->format('Y-m-d_His') . '.csv';
 
-        return response()->streamDownload(function () use ($parcelles) {
+        return response()->streamDownload(function () use ($parcelles, $superviseursParColline) {
             $sortie = fopen('php://output', 'w');
             fwrite($sortie, "\xEF\xBB\xBF");
 
             fputcsv($sortie, [
                 'Code ménage',
-                'Chef de ménage',
-                'Type de ménage',
+                'Caféiculteurs',
+                'Type de caféiculteur',
                 'CNI',
                 'Téléphone',
                 'Province',
@@ -629,6 +724,8 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
                 'Colline',
                 'ID enquêteur',
                 'Nom enquêteur',
+                'ID superviseur',
+                'Nom superviseur',
                 'Latitude',
                 'Longitude',
                 'Altitude',
@@ -661,8 +758,10 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
                     $menage->colline?->zone?->commune?->nom,
                     $menage->colline?->zone?->nom,
                     $menage->colline?->nom,
-                    $menage->enqueteur_id,
-                    $menage->enqueteur?->name ?? 'Non affecté',
+                    $parcelle->enqueteur_id ?? $menage->enqueteur_id,
+                    $parcelle->enqueteur?->name ?? $menage->enqueteur?->name ?? 'Non affecté',
+                    $superviseursParColline[$menage->colline_id]['id'] ?? null,
+                    $superviseursParColline[$menage->colline_id]['name'] ?? 'Non affecté',
                     $estPolygone ? '' : $parcelle->latitude,
                     $estPolygone ? '' : $parcelle->longitude,
                     $this->altitudeParcelle($parcelle),

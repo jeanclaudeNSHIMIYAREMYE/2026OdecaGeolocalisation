@@ -94,6 +94,7 @@ class MenageResource extends JsonResource
                     return [
                         'id' => $reponse->id,
                         'menage_id' => $reponse->menage_id,
+                        'enqueteur_id' => $reponse->enqueteur_id,
                         'parcelle_id' => $reponse->parcelle_id,
                         'question_id' => $reponse->question_id,
                         'valeur' => $reponse->valeur,

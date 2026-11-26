@@ -10,6 +10,8 @@ use App\Models\Zone;
 use App\Models\Colline;
 use App\Models\User;
 use App\Models\SyncLog;
+use App\Models\ReponseQuestionnaire;
+use Illuminate\Support\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -37,6 +39,67 @@ class StatistiqueController extends Controller
         return $user->estSuperAdmin()
             || $user->estAdmin()
             || $user->role === 'superviseur_national';
+    }
+
+    /**
+     * Retourne le ou les superviseurs correspondant à l'affectation
+     * territoriale de chaque enquêteur.
+     */
+    private function superviseursParEnqueteur($enqueteurs): array
+    {
+        $superviseurs = User::query()
+            ->whereIn('role', [
+                'superviseur_national',
+                'superviseur_provincial',
+                'superviseur_communal',
+            ])
+            ->with(['collines:id', 'communes:id'])
+            ->orderBy('name')
+            ->get(['id', 'name', 'role', 'province_id']);
+
+        $collines = Colline::query()
+            ->with('zone.commune')
+            ->get(['id', 'zone_id'])
+            ->keyBy('id');
+
+        return $enqueteurs->mapWithKeys(function (User $enqueteur) use ($superviseurs, $collines) {
+            $collinesEnqueteur = $enqueteur->collinesIds();
+            $superviseursTrouves = collect();
+
+            foreach ($collinesEnqueteur as $collineId) {
+                $colline = $collines->get($collineId);
+                $communeId = $colline?->zone?->commune?->id;
+                $provinceId = $colline?->zone?->commune?->province_id;
+
+                $superviseur = $superviseurs->first(function (User $user) use ($collineId, $communeId) {
+                    return $user->role === 'superviseur_communal'
+                        && ($user->collines->contains('id', $collineId)
+                            || ($communeId && $user->communes->contains('id', $communeId)));
+                });
+
+                $superviseur ??= $superviseurs->first(
+                    fn (User $user) => $user->role === 'superviseur_provincial'
+                        && $provinceId
+                        && (int) $user->province_id === (int) $provinceId
+                );
+
+                if ($superviseur) {
+                    $superviseursTrouves->push($superviseur->name);
+                }
+            }
+
+            if ($superviseursTrouves->isEmpty()) {
+                $superviseurNational = $superviseurs->first(
+                    fn (User $user) => $user->role === 'superviseur_national'
+                );
+
+                if ($superviseurNational) {
+                    $superviseursTrouves->push($superviseurNational->name);
+                }
+            }
+
+            return [$enqueteur->id => $superviseursTrouves->unique()->values()->implode(', ') ?: 'Non affecté'];
+        })->all();
     }
 
     /**
@@ -96,7 +159,8 @@ class StatistiqueController extends Controller
     private function appliquerFiltresMenage(
         Builder $query,
         Request $request,
-        User $user
+        User $user,
+        bool $avecDates = true
     ): Builder {
         $this->appliquerPorteeTerritoriale($query, $user);
 
@@ -140,11 +204,11 @@ class StatistiqueController extends Controller
             $query->where('enqueteur_id', $filtres['enqueteur_id']);
         }
 
-        if (!empty($filtres['date_debut'])) {
+        if ($avecDates && !empty($filtres['date_debut'])) {
             $query->whereDate('created_at', '>=', $filtres['date_debut']);
         }
 
-        if (!empty($filtres['date_fin'])) {
+        if ($avecDates && !empty($filtres['date_fin'])) {
             $query->whereDate('created_at', '<=', $filtres['date_fin']);
         }
 
@@ -156,12 +220,14 @@ class StatistiqueController extends Controller
      */
     private function menagesFiltres(
         Request $request,
-        User $user
+        User $user,
+        bool $avecDates = true
     ): Builder {
         return $this->appliquerFiltresMenage(
             Menage::query(),
             $request,
-            $user
+            $user,
+            $avecDates
         );
     }
 
@@ -172,12 +238,24 @@ class StatistiqueController extends Controller
         Request $request,
         User $user
     ): Builder {
-        $menages = $this->menagesFiltres($request, $user);
+        $menages = $this->menagesFiltres($request, $user, false);
 
-        return Parcelle::query()->whereIn(
+        $query = Parcelle::query()->whereIn(
             'menage_id',
             (clone $menages)->select('menages.id')
         );
+
+        $filtres = $request->only(self::CLES_FILTRES);
+
+        if (!empty($filtres['date_debut'])) {
+            $query->whereDate('parcelles.created_at', '>=', $filtres['date_debut']);
+        }
+
+        if (!empty($filtres['date_fin'])) {
+            $query->whereDate('parcelles.created_at', '<=', $filtres['date_fin']);
+        }
+
+        return $query;
     }
 
     /**
@@ -343,6 +421,26 @@ class StatistiqueController extends Controller
 
         $menages = $this->menagesFiltres($request, $user);
         $parcelles = $this->parcellesFiltrees($request, $user);
+        $questionnaires = ReponseQuestionnaire::query()
+            ->whereIn('menage_id', (clone $menages)->select('menages.id'));
+
+        $filtres = $request->only(self::CLES_FILTRES);
+
+        if (!empty($filtres['date_debut'])) {
+            $questionnaires->whereDate(
+                'reponses_questionnaire.created_at',
+                '>=',
+                $filtres['date_debut']
+            );
+        }
+
+        if (!empty($filtres['date_fin'])) {
+            $questionnaires->whereDate(
+                'reponses_questionnaire.created_at',
+                '<=',
+                $filtres['date_fin']
+            );
+        }
 
         // ----------------------------------------------------
         // INDICATEURS PRINCIPAUX
@@ -355,6 +453,15 @@ class StatistiqueController extends Controller
         $totalParcelles = (int) ($statistiquesParcelle->total ?? 0);
         $parcellesGeolocalisees = (int) ($statistiquesParcelle->geolocalisees ?? 0);
         $totalPieds = (int) ($statistiquesParcelle->pieds ?? 0);
+
+        $totalQuestionnaires = (int) (clone $questionnaires)
+            ->selectRaw('COUNT(DISTINCT menage_id) as total')
+            ->value('total');
+
+        $questionnairesTermines = (int) (clone $questionnaires)
+            ->whereHas('menage', fn (Builder $q) => $q->where('statut', 'termine'))
+            ->selectRaw('COUNT(DISTINCT menage_id) as total')
+            ->value('total');
 
         // ----------------------------------------------------
         // MENAGES PAR STATUT
@@ -393,8 +500,11 @@ class StatistiqueController extends Controller
 
         $listeEnqueteurs = $this->enqueteursFiltres($user)
             ->select('users.id', 'users.name', 'users.actif')
+            ->with('collines:id')
             ->orderBy('users.name')
             ->get();
+
+        $superviseursParEnqueteur = $this->superviseursParEnqueteur($listeEnqueteurs);
 
         // Agrégations globales : évite 3 requêtes par enquêteur.
         $menagesParEnqueteur = (clone $menages)
@@ -404,32 +514,132 @@ class StatistiqueController extends Controller
             ->get()
             ->keyBy('enqueteur_id');
 
+        $menagesParEnqueteurSource = (clone $menages)
+            ->select('enqueteur_id', 'source', DB::raw('COUNT(*) as total'))
+            ->whereNotNull('enqueteur_id')
+            ->groupBy('enqueteur_id', 'source')
+            ->get()
+            ->groupBy('enqueteur_id');
+
         $parcellesParEnqueteur = (clone $parcelles)
             ->join('menages', 'parcelles.menage_id', '=', 'menages.id')
-            ->select(
-                'menages.enqueteur_id',
-                DB::raw('COUNT(parcelles.id) as total_parcelles'),
-                DB::raw('COALESCE(SUM(parcelles.nombre_pieds), 0) as total_pieds')
+            ->selectRaw(
+                'COALESCE(parcelles.enqueteur_id, menages.enqueteur_id) as enqueteur_id'
             )
-            ->whereNotNull('menages.enqueteur_id')
-            ->groupBy('menages.enqueteur_id')
+            ->selectRaw(
+                'COUNT(parcelles.id) as total_parcelles, COALESCE(SUM(parcelles.nombre_pieds), 0) as total_pieds'
+            )
+            ->whereRaw('COALESCE(parcelles.enqueteur_id, menages.enqueteur_id) IS NOT NULL')
+            ->groupByRaw('COALESCE(parcelles.enqueteur_id, menages.enqueteur_id)')
             ->get()
             ->keyBy('enqueteur_id');
 
+        $questionnairesParEnqueteur = (clone $questionnaires)
+            ->join('menages', 'reponses_questionnaire.menage_id', '=', 'menages.id')
+            ->selectRaw(
+                'COALESCE(reponses_questionnaire.enqueteur_id, menages.enqueteur_id) as enqueteur_id'
+            )
+            ->selectRaw('COUNT(DISTINCT reponses_questionnaire.menage_id) as total_questionnaires')
+            ->selectRaw("COUNT(DISTINCT CASE WHEN menages.statut = 'termine' THEN reponses_questionnaire.menage_id END) as questionnaires_termines")
+            ->whereRaw('COALESCE(reponses_questionnaire.enqueteur_id, menages.enqueteur_id) IS NOT NULL')
+            ->groupByRaw('COALESCE(reponses_questionnaire.enqueteur_id, menages.enqueteur_id)')
+            ->get()
+            ->keyBy('enqueteur_id');
+
+        $derniereActivite = collect();
+
+        // Jours distincts pendant lesquels l'enquêteur a réalisé une activité.
+        $joursActiviteParEnqueteur = [];
+        $ajouterJoursActivite = function ($lignes) use (&$joursActiviteParEnqueteur): void {
+            foreach ($lignes as $ligne) {
+                if ($ligne->enqueteur_id && $ligne->date_activite) {
+                    $joursActiviteParEnqueteur[$ligne->enqueteur_id][] = Carbon::parse($ligne->date_activite)->toDateString();
+                }
+            }
+        };
+
+        $ajouterJoursActivite((clone $menages)
+            ->select('enqueteur_id', DB::raw('created_at as date_activite'))
+            ->whereNotNull('enqueteur_id')
+            ->whereNotNull('created_at')
+            ->get());
+
+        $parcellesAvecDates = (clone $parcelles)
+            ->join('menages', 'parcelles.menage_id', '=', 'menages.id')
+            ->selectRaw('COALESCE(parcelles.enqueteur_id, menages.enqueteur_id) as enqueteur_id, parcelles.created_at as date_activite')
+            ->whereRaw('COALESCE(parcelles.enqueteur_id, menages.enqueteur_id) IS NOT NULL')
+            ->whereNotNull('parcelles.created_at')
+            ->get();
+        $ajouterJoursActivite($parcellesAvecDates);
+
+        $ajouterJoursActivite((clone $questionnaires)
+            ->join('menages', 'reponses_questionnaire.menage_id', '=', 'menages.id')
+            ->selectRaw('COALESCE(reponses_questionnaire.enqueteur_id, menages.enqueteur_id) as enqueteur_id, reponses_questionnaire.created_at as date_activite')
+            ->whereRaw('COALESCE(reponses_questionnaire.enqueteur_id, menages.enqueteur_id) IS NOT NULL')
+            ->whereNotNull('reponses_questionnaire.created_at')
+            ->get());
+
+        foreach ([
+            (clone $menages)->select('enqueteur_id', DB::raw('MAX(COALESCE(date_derniere_activite, updated_at)) as derniere_activite'))->whereNotNull('enqueteur_id')->groupBy('enqueteur_id')->get(),
+            (clone $parcelles)->join('menages', 'parcelles.menage_id', '=', 'menages.id')->selectRaw('COALESCE(parcelles.enqueteur_id, menages.enqueteur_id) as enqueteur_id, MAX(parcelles.updated_at) as derniere_activite')->whereRaw('COALESCE(parcelles.enqueteur_id, menages.enqueteur_id) IS NOT NULL')->groupByRaw('COALESCE(parcelles.enqueteur_id, menages.enqueteur_id)')->get(),
+            (clone $questionnaires)->join('menages', 'reponses_questionnaire.menage_id', '=', 'menages.id')->selectRaw('COALESCE(reponses_questionnaire.enqueteur_id, menages.enqueteur_id) as enqueteur_id, MAX(reponses_questionnaire.updated_at) as derniere_activite')->whereRaw('COALESCE(reponses_questionnaire.enqueteur_id, menages.enqueteur_id) IS NOT NULL')->groupByRaw('COALESCE(reponses_questionnaire.enqueteur_id, menages.enqueteur_id)')->get(),
+        ] as $activites) {
+            foreach ($activites as $activite) {
+                if (!$activite->derniere_activite) {
+                    continue;
+                }
+                $ancienne = $derniereActivite->get($activite->enqueteur_id);
+                if (!$ancienne || Carbon::parse($activite->derniere_activite)->gt(Carbon::parse($ancienne))) {
+                    $derniereActivite->put($activite->enqueteur_id, $activite->derniere_activite);
+                }
+            }
+        }
+
         $statistiquesEnqueteurs = $listeEnqueteurs->map(function (User $enqueteur) use (
             $menagesParEnqueteur,
-            $parcellesParEnqueteur
+            $menagesParEnqueteurSource,
+            $parcellesParEnqueteur,
+            $questionnairesParEnqueteur,
+            $derniereActivite,
+            $joursActiviteParEnqueteur,
+            $parcellesAvecDates,
+            $superviseursParEnqueteur,
         ) {
             $statsMenages = $menagesParEnqueteur->get($enqueteur->id);
+            $statsSources = $menagesParEnqueteurSource->get($enqueteur->id, collect())->keyBy('source');
             $statsParcelles = $parcellesParEnqueteur->get($enqueteur->id);
+            $statsQuestionnaires = $questionnairesParEnqueteur->get($enqueteur->id);
+            $derniere = $derniereActivite->get($enqueteur->id);
+            $nombreJoursActivite = collect($joursActiviteParEnqueteur[$enqueteur->id] ?? [])->unique()->count();
+            $nombreJoursParcelles = $parcellesAvecDates
+                ->where('enqueteur_id', $enqueteur->id)
+                ->pluck('date_activite')
+                ->map(fn ($date) => Carbon::parse($date)->toDateString())
+                ->unique()
+                ->count();
+            $moyenneParcellesParJour = $nombreJoursParcelles > 0
+                ? round(((int) ($statsParcelles->total_parcelles ?? 0)) / $nombreJoursParcelles, 2)
+                : 0;
+            $etatActivite = !$derniere
+                ? 'Aucune activité'
+                : (Carbon::parse($derniere)->gte(now()->subDays(7)) ? 'Actif récent' : 'À relancer');
 
             return [
                 'id' => $enqueteur->id,
                 'nom' => $enqueteur->name,
+                'superviseur' => $superviseursParEnqueteur[$enqueteur->id] ?? 'Non affecté',
                 'actif' => (bool) $enqueteur->actif,
                 'total_menages' => (int) ($statsMenages->total_menages ?? 0),
+                'total_pre_enregistres' => (int) ($statsSources->get('pre_enregistre')->total ?? 0),
+                'total_terrain' => (int) ($statsSources->get('terrain')->total ?? 0),
                 'total_parcelles' => (int) ($statsParcelles->total_parcelles ?? 0),
                 'total_pieds' => (int) ($statsParcelles->total_pieds ?? 0),
+                'nombre_jours_activite' => $nombreJoursActivite,
+                'moyenne_parcelles_par_jour' => $moyenneParcellesParJour,
+                'total_questionnaires' => (int) ($statsQuestionnaires->total_questionnaires ?? 0),
+                'questionnaires_termines' => (int) ($statsQuestionnaires->questionnaires_termines ?? 0),
+                'derniere_activite' => $derniere,
+                'etat_activite' => $etatActivite,
             ];
         })->values();
 
@@ -482,19 +692,16 @@ class StatistiqueController extends Controller
             ->get();
 
         // ----------------------------------------------------
-        // EVOLUTION HEBDOMADAIRE DES MENAGES
-        // PostgreSQL
+        // EVOLUTION HEBDOMADAIRE DES MENAGES (portable)
         // ----------------------------------------------------
 
         $evolutionHebdomadaire = (clone $menages)
-            ->selectRaw(
-                "DATE_TRUNC('week', menages.created_at) as semaine,
-                 COUNT(*) as total"
-            )
-            ->whereNotNull('menages.created_at')
-            ->groupByRaw("DATE_TRUNC('week', menages.created_at)")
-            ->orderBy('semaine')
-            ->get();
+            ->get(['created_at'])
+            ->filter(fn (Menage $menage) => $menage->created_at)
+            ->groupBy(fn (Menage $menage) => Carbon::parse($menage->created_at)->startOfWeek()->toDateString())
+            ->map(fn ($lignes, $semaine) => ['semaine' => $semaine, 'total' => $lignes->count()])
+            ->sortBy('semaine')
+            ->values();
 
         // ----------------------------------------------------
         // SYNCHRONISATIONS
@@ -560,6 +767,8 @@ class StatistiqueController extends Controller
                 'total_parcelles' => $totalParcelles,
                 'parcelles_geolocalisees' => $parcellesGeolocalisees,
                 'total_pieds' => (int) $totalPieds,
+                'total_questionnaires' => $totalQuestionnaires,
+                'questionnaires_termines' => $questionnairesTermines,
             ],
 
             'menagesParStatut' => $menagesParStatut,

@@ -1,6 +1,7 @@
 <?php
 use App\Http\Controllers\Api\V1\AuthController;
 use App\Http\Controllers\Api\V1\AccueilController;
+use App\Http\Controllers\Api\V1\ActiviteController;
 use App\Http\Controllers\Api\V1\GeoReferenceController;
 use App\Http\Controllers\Api\V1\MenageController;
 use App\Http\Controllers\Api\V1\ParcelleController;
@@ -101,6 +102,9 @@ Route::prefix('v1')
 
             Route::post('/reponses/lot', [ReponseController::class, 'storeLot'])
                 ->name('reponses.lot');
+
+            Route::post('/activites', [ActiviteController::class, 'store'])
+                ->name('activites.store');
 
             Route::get('/arborescence/connected', [
                 GeoReferenceController::class,

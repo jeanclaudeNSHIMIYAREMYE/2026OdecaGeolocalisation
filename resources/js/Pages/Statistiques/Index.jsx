@@ -339,6 +339,18 @@ function BadgeStatut({ actif }) {
     );
 }
 
+function BadgeActivite({ etat }) {
+    const recent = etat === 'Actif récent';
+    const relance = etat === 'À relancer';
+    return (
+        <span className={`inline-flex rounded-full px-2 py-1 text-xs font-medium ring-1 ${
+            recent ? 'bg-green-50 text-green-700 ring-green-200' : relance ? 'bg-amber-50 text-amber-700 ring-amber-200' : 'bg-gray-100 text-gray-600 ring-gray-200'
+        }`}>
+            {etat || 'Aucune activité'}
+        </span>
+    );
+}
+
 // ============================================================
 // PAGE PRINCIPALE
 // ============================================================
@@ -377,6 +389,8 @@ export default function Index({
     const totalParcelles = Number(indicateurs.total_parcelles ?? 0);
     const totalGeolocalisees = Number(indicateurs.parcelles_geolocalisees ?? 0);
     const totalPieds = Number(indicateurs.total_pieds ?? 0);
+    const totalQuestionnaires = Number(indicateurs.total_questionnaires ?? 0);
+    const questionnairesTermines = Number(indicateurs.questionnaires_termines ?? 0);
 
     const tauxGeolocalisation = calculerPourcentage(
         totalGeolocalisees,
@@ -619,7 +633,14 @@ export default function Index({
 
                     {/* KPI */}
 
-                    <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                        <h3 className="text-sm font-semibold text-gray-800">Résumé global</h3>
+                        <a href={route('rapports.xlsx', filtres)} className="rounded-lg bg-green-700 px-4 py-2 text-sm font-semibold text-white hover:bg-green-800">
+                            Exporter Excel
+                        </a>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-8">
                         <CarteKpi
                             titre="Caféiculteurs"
                             valeur={totalMenages}
@@ -653,6 +674,22 @@ export default function Index({
                         <CarteKpi
                             titre="Moy. pieds / parcelle"
                             valeur={moyennePieds}
+                            fond="sta-fond-sombre"
+                            icone={ICONES.moyenne}
+                        />
+
+                        <CarteKpi
+                            titre="Enquêteurs actifs"
+                            titre="Questionnaires"
+                            valeur={totalQuestionnaires}
+                            fond="sta-fond-vert"
+                            icone={ICONES.menages}
+                        />
+
+                        <CarteKpi
+                            titre="Complétés"
+                            valeur={questionnairesTermines}
+                            sousTitre={`${calculerPourcentage(questionnairesTermines, totalQuestionnaires)}%`}
                             fond="sta-fond-sombre"
                             icone={ICONES.moyenne}
                         />
@@ -944,7 +981,13 @@ export default function Index({
                                         'Enquêteur',
                                         'Statut',
                                         'Caféiculteurs',
+                                        'Pré-enregistrés',
+                                        'Terrain',
                                         'Parcelles',
+                                        'Questionnaires',
+                                        "Jours d'activite",
+                                        'Moyenne parcelles / jour',
+                                        'Questionnaires terminés',
                                         'Pieds de café',
                                     ]}
                                 />
@@ -971,7 +1014,25 @@ export default function Index({
                                                     {formatNombre(enqueteur.total_menages)}
                                                 </td>
                                                 <td className="px-6 py-3 tabular-nums text-gray-600">
+                                                    {formatNombre(enqueteur.total_pre_enregistres)}
+                                                </td>
+                                                <td className="px-6 py-3 tabular-nums text-gray-600">
+                                                    {formatNombre(enqueteur.total_terrain)}
+                                                </td>
+                                                <td className="px-6 py-3 tabular-nums text-gray-600">
                                                     {formatNombre(enqueteur.total_parcelles)}
+                                                </td>
+                                                <td className="px-6 py-3 tabular-nums text-gray-600">
+                                                    {formatNombre(enqueteur.total_questionnaires)}
+                                                </td>
+                                                <td className="px-6 py-3 tabular-nums text-gray-600">
+                                                    {formatNombre(enqueteur.nombre_jours_activite)}
+                                                </td>
+                                                <td className="px-6 py-3 tabular-nums text-gray-600">
+                                                    {enqueteur.moyenne_parcelles_par_jour ?? 0}
+                                                </td>
+                                                <td className="px-6 py-3 tabular-nums text-gray-600">
+                                                    {formatNombre(enqueteur.questionnaires_termines)}
                                                 </td>
                                                 <td className="px-6 py-3 tabular-nums text-gray-600">
                                                     {formatNombre(enqueteur.total_pieds)}
@@ -981,7 +1042,7 @@ export default function Index({
 
                                     {listeEnqueteurs.length === 0 && (
                                         <tr>
-                                            <td colSpan={5} className="px-6 py-8 text-center text-gray-400">
+                                            <td colSpan={11} className="px-6 py-8 text-center text-gray-400">
                                                 Aucun enquêteur disponible.
                                             </td>
                                         </tr>
@@ -1022,6 +1083,51 @@ export default function Index({
                             </div>
                         </div>
                     </div>
+
+                    {/* Détails supprimés de l'affichage à la demande */}
+                    {/*
+                    <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+                        <div className={`${CLASSE_CARTE} overflow-hidden`}>
+                            <TitreCarte>Détail des parcelles enregistrées</TitreCarte>
+                            <div className="max-h-96 overflow-auto">
+                                <table className="w-full text-left text-sm">
+                                    <EnTeteTableau colonnes={['Enquêteur', 'Caféiculteur', 'Type', 'Date']} />
+                                    <tbody className="divide-y divide-gray-100">
+                                        {detailsParcelles.map((parcelle) => (
+                                            <tr key={parcelle.id} className="sta-ligne hover:bg-green-50/60">
+                                                <td className="px-4 py-3 text-gray-700">{parcelle.enqueteur?.name || 'Non attribué'}</td>
+                                                <td className="px-4 py-3 text-gray-700">{parcelle.menage?.code_menage || '—'}</td>
+                                                <td className="px-4 py-3 text-gray-600">{parcelle.type_parcelle || '—'}</td>
+                                                <td className="px-4 py-3 text-gray-500">{parcelle.created_at ? new Date(parcelle.created_at).toLocaleDateString('fr-FR') : '—'}</td>
+                                            </tr>
+                                        ))}
+                                        {!detailsParcelles.length && <tr><td colSpan={4} className="px-4 py-8 text-center text-gray-400">Aucune parcelle pour ces filtres.</td></tr>}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div className={`${CLASSE_CARTE} overflow-hidden`}>
+                            <TitreCarte>Détail des questionnaires</TitreCarte>
+                            <div className="max-h-96 overflow-auto">
+                                <table className="w-full text-left text-sm">
+                                    <EnTeteTableau colonnes={['Enquêteur', 'Caféiculteur', 'Question', 'État']} />
+                                    <tbody className="divide-y divide-gray-100">
+                                        {detailsQuestionnaires.map((reponse) => (
+                                            <tr key={reponse.id} className="sta-ligne hover:bg-green-50/60">
+                                                <td className="px-4 py-3 text-gray-700">{reponse.enqueteur?.name || 'Non attribué'}</td>
+                                                <td className="px-4 py-3 text-gray-700">{reponse.menage?.code_menage || '—'}</td>
+                                                <td className="max-w-[220px] truncate px-4 py-3 text-gray-600" title={reponse.question?.libelle}>{reponse.question?.libelle || reponse.question?.code || '—'}</td>
+                                                <td className="px-4 py-3 text-gray-600">{reponse.menage?.statut || '—'}</td>
+                                            </tr>
+                                        ))}
+                                        {!detailsQuestionnaires.length && <tr><td colSpan={4} className="px-4 py-8 text-center text-gray-400">Aucun questionnaire pour ces filtres.</td></tr>}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                    */}
 
                 </div>
             </div>
