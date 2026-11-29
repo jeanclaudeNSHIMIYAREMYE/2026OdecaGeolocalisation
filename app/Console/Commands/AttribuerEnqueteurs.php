@@ -30,7 +30,6 @@ class AttribuerEnqueteurs extends Command
             SELECT m.id
             FROM menages m
             WHERE m.enqueteur_id IS NOT NULL
-              AND m.code_menage IS NOT NULL
               AND m.nom_chef_menage IS NOT NULL
               AND m.prenom_chef_menage IS NOT NULL
               AND NOT EXISTS (
@@ -58,7 +57,6 @@ class AttribuerEnqueteurs extends Command
                   SELECT 1 FROM menages d
                   WHERE d.id <> m.id
                     AND d.colline_id <> m.colline_id
-                    AND d.code_menage = m.code_menage
                     AND d.nom_chef_menage = m.nom_chef_menage
                     AND d.prenom_chef_menage = m.prenom_chef_menage
                     AND (
