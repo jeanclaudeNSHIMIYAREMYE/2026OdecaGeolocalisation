@@ -21,15 +21,13 @@ class AttribuerEnqueteurs extends Command
      * 2. nom et prénom du chef de ménage renseignés (pour vérifier le doublon)
      * 3. aucune colline autre que la colline principale n'est liée dans menage_colline
      * 4. cette colline a exactement un utilisateur ayant le rôle enqueteur
-     * 5. le ménage n'est pas dupliqué sur une autre colline
-     *    (mêmes nom, prénom et date de naissance)
      */
     private function menagesEligibles(): string
     {
         return '
             SELECT m.id
             FROM menages m
-            WHERE m.enqueteur_id IS NOT NULL
+            WHERE m.enqueteur_id IS NULL
               AND m.nom_chef_menage IS NOT NULL
               AND m.prenom_chef_menage IS NOT NULL
               AND NOT EXISTS (
@@ -50,19 +48,8 @@ class AttribuerEnqueteurs extends Command
                   FROM colline_user cu
                   INNER JOIN users u ON u.id = cu.user_id
                   WHERE cu.colline_id = m.colline_id
-                    AND cu.user_id = m.enqueteur_id
+                    /*AND cu.user_id = m.enqueteur_id*/
                     AND u.role = \'enqueteur\'
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM menages d
-                  WHERE d.id <> m.id
-                    AND d.colline_id <> m.colline_id
-                    AND d.nom_chef_menage = m.nom_chef_menage
-                    AND d.prenom_chef_menage = m.prenom_chef_menage
-                    AND (
-                        d.date_naissance = m.date_naissance
-                        OR (d.date_naissance IS NULL AND m.date_naissance IS NULL)
-                    )
               )
         ';
     }
