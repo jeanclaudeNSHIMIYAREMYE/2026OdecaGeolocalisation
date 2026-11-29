@@ -27,7 +27,7 @@ class AttribuerEnqueteurs extends Command
         return '
             SELECT m.id
             FROM menages m
-            WHERE m.enqueteur_id IS NULL
+            WHERE m.enqueteur_id IS NOT NULL
               AND m.nom_chef_menage IS NOT NULL
               AND m.prenom_chef_menage IS NOT NULL
               AND NOT EXISTS (
@@ -48,7 +48,7 @@ class AttribuerEnqueteurs extends Command
                   FROM colline_user cu
                   INNER JOIN users u ON u.id = cu.user_id
                   WHERE cu.colline_id = m.colline_id
-                    /*AND cu.user_id = m.enqueteur_id*/
+                    AND cu.user_id = m.enqueteur_id
                     AND u.role = \'enqueteur\'
               )
         ';
