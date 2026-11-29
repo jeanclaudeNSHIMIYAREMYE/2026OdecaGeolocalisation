@@ -39,6 +39,18 @@ class AttribuerMenageEnqueteur extends Command
                   WHERE cu.colline_id = m.colline_id
                     AND u.role = \'enqueteur\'
               ) = 1
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM menages d
+                  WHERE d.id <> m.id
+                    AND d.colline_id <> m.colline_id
+                    AND d.nom_chef_menage = m.nom_chef_menage
+                    AND d.prenom_chef_menage = m.prenom_chef_menage
+                    AND (
+                        d.date_naissance = m.date_naissance
+                        OR (d.date_naissance IS NULL AND m.date_naissance IS NULL)
+                    )
+              )
         ';
     }
 
@@ -92,7 +104,7 @@ class AttribuerMenageEnqueteur extends Command
                 $menages
             )
         );
-        $this->line('Total : '.count($menages).' ménage(s)');
+        $this->line('Total : ' . count($menages) . ' ménage(s)');
 
         if ($this->option('dry-run')) {
             $this->warn('Mode simulation : aucune donnée modifiée.');
@@ -107,42 +119,26 @@ class AttribuerMenageEnqueteur extends Command
         }
 
         $nombreAttendu = count($menages);
-        $nombreMisAJour = DB::transaction(function () use ($eligibles, $nombreAttendu): int {
-            $menagesActuels = DB::select("
-                SELECT m.id,
-                    (
-                        SELECT cu.user_id
-                        FROM colline_user cu
-                        INNER JOIN users u ON u.id = cu.user_id
-                        WHERE cu.colline_id = m.colline_id
-                          AND u.role = 'enqueteur'
-                    ) AS enqueteur_id
-                FROM menages m
-                WHERE m.id IN ({$eligibles})
+        $nombreMisAJour = DB::transaction(function () use ($eligibles): int {
+            return DB::update("
+                UPDATE menages
+                SET enqueteur_id = (
+                    SELECT cu.user_id
+                    FROM colline_user cu
+                    INNER JOIN users u ON u.id = cu.user_id
+                    WHERE cu.colline_id = menages.colline_id
+                      AND u.role = 'enqueteur'
+                )
+                WHERE enqueteur_id IS NULL
+                  AND id IN ({$eligibles})
             ");
-
-            if (count($menagesActuels) !== $nombreAttendu) {
-                throw new RuntimeException(
-                    'Les ménages éligibles ont changé depuis leur affichage. Aucune mise à jour effectuée.'
-                );
-            }
-
-            $nombreMisAJour = 0;
-            foreach ($menagesActuels as $menage) {
-                $nombreMisAJour += DB::table('menages')
-                    ->where('id', $menage->id)
-                    ->whereNull('enqueteur_id')
-                    ->update(['enqueteur_id' => $menage->enqueteur_id]);
-            }
-
-            if ($nombreMisAJour !== $nombreAttendu) {
-                throw new RuntimeException(
-                    "Contrôle échoué : {$nombreAttendu} ménage(s) attendu(s), {$nombreMisAJour} mis à jour."
-                );
-            }
-
-            return $nombreMisAJour;
         });
+
+        if ($nombreMisAJour !== $nombreAttendu) {
+            throw new RuntimeException(
+                "Contrôle échoué : {$nombreAttendu} ménage(s) attendu(s), {$nombreMisAJour} mis à jour."
+            );
+        }
 
         $this->info("Terminé : {$nombreMisAJour} ménage(s) mis à jour.");
 
