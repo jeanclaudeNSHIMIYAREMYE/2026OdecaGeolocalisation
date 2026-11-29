@@ -27,7 +27,12 @@ class AttribuerEnqueteurs extends Command
     private function menagesEligibles(): string
     {
         return '
-            SELECT m.id
+            SELECT
+                m.id,
+                m.code_menage,
+                m.statut,
+                m.colline_id,
+                m.enqueteur_id
             FROM menages m
             WHERE m.enqueteur_id IS NOT NULL
               AND m.nom_chef_menage IS NOT NULL
@@ -114,13 +119,14 @@ class AttribuerEnqueteurs extends Command
         }
 
         $eligibles = $this->menagesEligibles();
+        $eligiblesIds = 'SELECT eligible.id FROM (' . $eligibles . ') AS eligible';
 
         // Afficher les IDs des ménages éligibles
         $idsEligibles = DB::select($eligibles);
 
-        $this->info('IDs des ménages éligibles :');
+        /*  $this->info('IDs des ménages éligibles :');
 
-        if (count($idsEligibles) === 0) {
+       if (count($idsEligibles) === 0) {
             $this->warn('Aucun ménage éligible.');
         } else {
             foreach ($idsEligibles as $menage) {
@@ -128,7 +134,21 @@ class AttribuerEnqueteurs extends Command
             }
 
             $this->info('Total des ménages éligibles : ' . count($idsEligibles));
-        }
+        } */
+
+        $this->table(
+            ['ID ménage', 'Code ménage', 'Statut', 'ID colline', 'ID enquêteur'],
+            array_map(
+                fn (object $menage): array => [
+                    $menage->id,
+                    $menage->code_menage,
+                    $menage->statut,
+                    $menage->colline_id,
+                    $menage->enqueteur_id,
+                ],
+                $idsEligibles
+            )
+        );
 
         // 1. État actuel : lignes déjà renseignées (NOT NULL) et lignes NULL
         $avant = $this->afficherEtat('État actuel (avant mise à jour) :', $tables);
@@ -140,11 +160,7 @@ class AttribuerEnqueteurs extends Command
 
             $lignes = DB::table($table)
                 ->whereNull('enqueteur_id')
-                ->whereIn('menage_id', function ($query) use ($eligibles) {
-                    $query->select('id')
-                        ->from('menages')
-                        ->whereRaw('id IN (' . $eligibles . ')');
-                })
+                ->whereRaw("menage_id IN ({$eligiblesIds})")
                 ->select('id', 'menage_id', 'enqueteur_id')
                 ->get();
 
@@ -184,7 +200,7 @@ class AttribuerEnqueteurs extends Command
         }
 
         // 3. Mise à jour : uniquement les lignes NULL, avec contrôle de sécurité
-        DB::transaction(function () use ($tables, $eligibles, $avant) {
+        DB::transaction(function () use ($tables, $eligiblesIds, $avant) {
             foreach ($tables as $table) {
                 $lignes = DB::update("
                     UPDATE {$table}
@@ -193,7 +209,7 @@ class AttribuerEnqueteurs extends Command
                         WHERE m.id = {$table}.menage_id
                     )
                     WHERE enqueteur_id IS NULL
-                      AND menage_id IN ($eligibles)
+                      AND menage_id IN ({$eligiblesIds})
                 ");
                 $this->info("{$table} : {$lignes} ligne(s) mise(s) à jour.");
 
