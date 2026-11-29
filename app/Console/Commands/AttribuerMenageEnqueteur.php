@@ -24,8 +24,7 @@ class AttribuerMenageEnqueteur extends Command
             SELECT m.id
             FROM menages m
             WHERE m.enqueteur_id IS NULL
-              AND m.nom_chef_menage IS NOT NULL
-              AND m.prenom_chef_menage IS NOT NULL
+              AND m.code_menage IS NOT NULL
               AND NOT EXISTS (
                   SELECT 1
                   FROM menage_colline mc
@@ -71,6 +70,21 @@ class AttribuerMenageEnqueteur extends Command
         }
 
         $eligibles = $this->menagesEligibles();
+         // Afficher les IDs des ménages éligibles
+        $idsEligibles = DB::select($eligibles);
+
+        $this->info('IDs des ménages éligibles :');
+
+        if (count($idsEligibles) === 0) {
+            $this->warn('Aucun ménage éligible.');
+        } else {
+            foreach ($idsEligibles as $menage) {
+                $this->line('- Ménage ID : ' . $menage->id);
+            }
+
+            $this->info('Total des ménages éligibles : ' . count($idsEligibles));
+        }
+
         $menages = DB::select("
             SELECT m.id, m.code_menage, m.colline_id,
                 (
