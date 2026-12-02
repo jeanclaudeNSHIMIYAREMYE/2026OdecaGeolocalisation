@@ -136,7 +136,7 @@ class AttribuerEnqueteurs extends Command
             $this->info('Total des ménages éligibles : ' . count($idsEligibles));
         } */
 
-        $this->table(
+        /* $this->table(
             ['ID ménage', 'Code ménage', 'Statut', 'ID colline', 'ID enquêteur'],
             array_map(
                 fn (object $menage): array => [
@@ -148,7 +148,7 @@ class AttribuerEnqueteurs extends Command
                 ],
                 $idsEligibles
             )
-        );
+        ); */
 
         // 1. État actuel : lignes déjà renseignées (NOT NULL) et lignes NULL
         $avant = $this->afficherEtat('État actuel (avant mise à jour) :', $tables);
@@ -172,7 +172,7 @@ class AttribuerEnqueteurs extends Command
                 continue;
             }
 
-            $this->table(
+            /* $this->table(
                 ['ID ligne', 'ID ménage', 'Enquêteur actuel'],
                 $lignes->map(function ($ligne) {
                     return [
@@ -181,7 +181,7 @@ class AttribuerEnqueteurs extends Command
                         $ligne->enqueteur_id ?? 'NULL'
                     ];
                 })->toArray()
-            );
+            ); */
 
             $this->info('Total : ' . $lignes->count() . ' ligne(s)');
         }
@@ -200,8 +200,12 @@ class AttribuerEnqueteurs extends Command
         }
 
         // 3. Mise à jour : uniquement les lignes NULL, avec contrôle de sécurité
-        DB::transaction(function () use ($tables, $eligiblesIds, $avant) {
+        DB::transaction(function () use ($tables, $eligiblesIds) {
             foreach ($tables as $table) {
+                // Reprendre la référence juste avant l'update : le comptage
+                // affiché avant confirmation peut être devenu obsolète.
+                $avecAvant = DB::table($table)->whereNotNull('enqueteur_id')->count();
+
                 $lignes = DB::update("
                     UPDATE {$table}
                     SET enqueteur_id = (
@@ -214,7 +218,7 @@ class AttribuerEnqueteurs extends Command
                 $this->info("{$table} : {$lignes} ligne(s) mise(s) à jour.");
 
                 // Contrôle : NOT NULL après = NOT NULL avant + lignes mises à jour
-                $attendu = $avant[$table]['avec'] + $lignes;
+                $attendu = $avecAvant + $lignes;
                 $reel = DB::table($table)->whereNotNull('enqueteur_id')->count();
                 if ($reel !== $attendu) {
                     throw new RuntimeException(

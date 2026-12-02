@@ -209,20 +209,26 @@ public function valeurReponse(string $codeQuestion): mixed
 
 public function nombreVergersDeclares(): ?int
 {
-    $vergers = $this->valeurReponse('effectif_vergers');
-    $sousVergers = $this->valeurReponse('effectif_sous_vergers');
+    $vergers = $this->nombreDeclare('effectif_vergers');
+    $sousVergers = $this->nombreDeclare('effectif_sous_vergers');
 
-    $vergers = $vergers === null || $vergers === '' ? 0 : $vergers;
-    $sousVergers = $sousVergers === null || $sousVergers === '' ? 0 : $sousVergers;
-
-    if (
-        !is_numeric($vergers) || (int) $vergers < 0 ||
-        !is_numeric($sousVergers) || (int) $sousVergers < 0
-    ) {
+    if ($vergers === null || $sousVergers === null) {
         return null;
     }
 
-    return (int) $vergers + (int) $sousVergers;
+    return $vergers + $sousVergers;
+}
+
+private function nombreDeclare(string $codeQuestion): ?int
+{
+    $valeur = $this->valeurReponse($codeQuestion);
+    $valeur = $valeur === null || $valeur === '' ? 0 : $valeur;
+
+    if (!is_numeric($valeur) || (int) $valeur < 0) {
+        return null;
+    }
+
+    return (int) $valeur;
 }
 
 /**
@@ -302,19 +308,28 @@ public function calculerStatut(): string
         return 'termine';
     }
 
-    $declares = $this->nombreVergersDeclares();
+    $vergersDeclares = $this->nombreDeclare('effectif_vergers');
+    $sousVergersDeclares = $this->nombreDeclare('effectif_sous_vergers');
 
-    // Impossible de confirmer la fin sans connaître le nombre déclaré.
-    if ($declares === null) {
+    if ($vergersDeclares === null || $sousVergersDeclares === null) {
         return 'en_attente';
     }
 
-    // Toutes les parcelles déclarées doivent être enregistrées.
-    if ($nombreParcelles === $declares) {
+    $sousVergersEnregistres = $this->parcelles()
+        ->where('type_parcelle', 'sous_verger')
+        ->count();
+
+    if (
+        $vergersDeclares === 0
+        && $sousVergersDeclares > 0
+        && $sousVergersEnregistres > 0
+    ) {
         return 'termine';
     }
 
-    return 'en_attente';
+    return $nombreParcelles === ($vergersDeclares + $sousVergersDeclares)
+        ? 'termine'
+        : 'en_attente';
 }
 
 /**
@@ -327,7 +342,8 @@ public function calculerStatut(): string
 public function calculerStatutAvecContexte(
     Collection $questions,
     Collection $reponses,
-    int $nombreParcelles
+    int $nombreParcelles,
+    int $nombreSousVergersEnregistres
 ): string {
     if ($reponses->isEmpty() && $nombreParcelles === 0) {
         return 'a_faire';
@@ -347,28 +363,36 @@ public function calculerStatutAvecContexte(
         return 'termine';
     }
 
-    $vergers = $this->valeurReponseAvecContexte(
+    $vergersDeclares = $this->valeurReponseAvecContexte(
         'effectif_vergers',
         $questions,
         $reponses
     );
-    $sousVergers = $this->valeurReponseAvecContexte(
+    $sousVergersDeclares = $this->valeurReponseAvecContexte(
         'effectif_sous_vergers',
         $questions,
         $reponses
     );
 
-    $vergers = $vergers === null || $vergers === '' ? 0 : $vergers;
-    $sousVergers = $sousVergers === null || $sousVergers === '' ? 0 : $sousVergers;
+    $vergersDeclares = $vergersDeclares === null || $vergersDeclares === '' ? 0 : $vergersDeclares;
+    $sousVergersDeclares = $sousVergersDeclares === null || $sousVergersDeclares === '' ? 0 : $sousVergersDeclares;
 
     if (
-        !is_numeric($vergers) || (int) $vergers < 0 ||
-        !is_numeric($sousVergers) || (int) $sousVergers < 0
+        !is_numeric($vergersDeclares) || (int) $vergersDeclares < 0 ||
+        !is_numeric($sousVergersDeclares) || (int) $sousVergersDeclares < 0
     ) {
         return 'en_attente';
     }
 
-    return $nombreParcelles === ((int) $vergers + (int) $sousVergers)
+    if (
+        (int) $vergersDeclares === 0
+        && (int) $sousVergersDeclares > 0
+        && $nombreSousVergersEnregistres > 0
+    ) {
+        return 'termine';
+    }
+
+    return $nombreParcelles === ((int) $vergersDeclares + (int) $sousVergersDeclares)
         ? 'termine'
         : 'en_attente';
 }

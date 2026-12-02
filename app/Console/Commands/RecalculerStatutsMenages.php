@@ -34,7 +34,11 @@ class RecalculerStatutsMenages extends Command
 
         Menage::withoutGlobalScopes()
             ->select(['id', 'code_menage', 'statut'])
-            ->withCount('parcelles')
+            ->withCount([
+                'parcelles',
+                'parcelles as sous_vergers_enregistres_count' => fn ($query) => $query
+                    ->where('type_parcelle', 'sous_verger'),
+            ])
             ->with([
                 'reponses' => fn ($query) => $query
                     ->withoutGlobalScopes()
@@ -55,7 +59,8 @@ class RecalculerStatutsMenages extends Command
                     $nouveauStatut = $menage->calculerStatutAvecContexte(
                         $questions,
                         $menage->reponses,
-                        (int) $menage->parcelles_count
+                        (int) $menage->parcelles_count,
+                        (int) $menage->sous_vergers_enregistres_count
                     );
 
                     $parStatut[$nouveauStatut] = ($parStatut[$nouveauStatut] ?? 0) + 1;

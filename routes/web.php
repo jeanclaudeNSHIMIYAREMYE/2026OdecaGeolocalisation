@@ -3,17 +3,17 @@
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\ExportController;
 use App\Http\Controllers\MenageController;
+use App\Http\Controllers\MenageExportController;
+use App\Http\Controllers\MenageImportController;
 use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\RapportController;
 use App\Http\Controllers\StatistiqueController;
+use App\Http\Controllers\SuiviMenagesController;
+use App\Http\Controllers\SuiviMenagesExportController;
 use App\Http\Controllers\UserController;
 use Illuminate\Foundation\Application;
 use Illuminate\Support\Facades\Route;
 use Inertia\Inertia;
-use App\Http\Controllers\MenageExportController;
-use App\Http\Controllers\MenageImportController;
-use App\Http\Controllers\SuiviMenagesController;
-use App\Http\Controllers\SuiviMenagesExportController;
 
 Route::get('/', function () {
     return Inertia::render('Welcome', [
@@ -111,7 +111,6 @@ Route::put('/menages/{menage}/parcelles/{parcelle}', [MenageController::class, '
     ->middleware(['auth', 'verified', 'role:admin,superviseur_provincial,superviseur_communal'])
     ->name('menages.parcelles.update');
 
-
 Route::put('/menages/{menage}/reponses/{reponse}', [MenageController::class, 'modifierReponse'])
     ->middleware(['auth', 'verified', 'role:admin,superviseur_national,superviseur_provincial,superviseur_communal'])
     ->name('menages.reponses.update');
@@ -147,11 +146,11 @@ Route::middleware(['auth', 'verified', 'role:admin,superviseur_national,supervis
 
         Route::middleware('role:admin')->group(function () {
             Route::delete('/{utilisateur}', [UserController::class, 'destroy'])->name('destroy');
-            });
-            Route::get('/export', [UserController::class, 'exporter'])->name('export');
-            Route::patch('/{utilisateur}/basculer-statut', [UserController::class, 'basculerStatut'])->name('basculer-statut');
-            Route::get('/{utilisateur}/modifier', [UserController::class, 'edit'])->name('edit');
-            Route::put('/{utilisateur}', [UserController::class, 'update'])->name('update');
+        });
+        Route::get('/export', [UserController::class, 'exporter'])->name('export');
+        Route::patch('/{utilisateur}/basculer-statut', [UserController::class, 'basculerStatut'])->name('basculer-statut');
+        Route::get('/{utilisateur}/modifier', [UserController::class, 'edit'])->name('edit');
+        Route::put('/{utilisateur}', [UserController::class, 'update'])->name('update');
     });
 
 require __DIR__.'/auth.php';

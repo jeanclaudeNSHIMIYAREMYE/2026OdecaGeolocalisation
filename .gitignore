@@ -26,3 +26,4 @@ Homestead.json
 Homestead.yaml
 Thumbs.db
 database_backup/ 
+database/geo.sql 
