@@ -202,29 +202,37 @@ class AttribuerEnqueteurs extends Command
         // 3. Mise à jour : uniquement les lignes NULL, avec contrôle de sécurité
         DB::transaction(function () use ($tables, $eligiblesIds) {
             foreach ($tables as $table) {
-                // Reprendre la référence juste avant l'update : le comptage
-                // affiché avant confirmation peut être devenu obsolète.
-                $avecAvant = DB::table($table)->whereNotNull('enqueteur_id')->count();
+                $ids = DB::table($table)
+                    ->whereNull('enqueteur_id')
+                    ->whereRaw("menage_id IN ({$eligiblesIds})")
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->pluck('id');
 
-                $lignes = DB::update("
-                    UPDATE {$table}
-                    SET enqueteur_id = (
-                        SELECT m.enqueteur_id FROM menages m
-                        WHERE m.id = {$table}.menage_id
-                    )
-                    WHERE enqueteur_id IS NULL
-                      AND menage_id IN ({$eligiblesIds})
-                ");
-                $this->info("{$table} : {$lignes} ligne(s) mise(s) à jour.");
+                $lignes = 0;
+                foreach ($ids->chunk(500) as $lot) {
+                    $lignes += DB::table($table)
+                        ->whereIn('id', $lot)
+                        ->whereNull('enqueteur_id')
+                        ->update([
+                            'enqueteur_id' => DB::raw(
+                                "(SELECT m.enqueteur_id FROM menages m WHERE m.id = {$table}.menage_id)"
+                            ),
+                        ]);
 
-                // Contrôle : NOT NULL après = NOT NULL avant + lignes mises à jour
-                $attendu = $avecAvant + $lignes;
-                $reel = DB::table($table)->whereNotNull('enqueteur_id')->count();
-                if ($reel !== $attendu) {
-                    throw new RuntimeException(
-                        "Contrôle échoué sur {$table} (attendu {$attendu}, obtenu {$reel}). Annulation."
-                    );
+                    $restantes = DB::table($table)
+                        ->whereIn('id', $lot)
+                        ->whereNull('enqueteur_id')
+                        ->count();
+
+                    if ($restantes > 0) {
+                        throw new RuntimeException(
+                            "Contrôle échoué sur {$table} : {$restantes} ligne(s) ciblée(s) restent sans enquêteur. Annulation."
+                        );
+                    }
                 }
+
+                $this->info("{$table} : {$lignes} ligne(s) mise(s) à jour.");
             }
         });
 
