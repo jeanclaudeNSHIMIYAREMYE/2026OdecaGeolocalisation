@@ -144,12 +144,15 @@ export default function Index({
     peutDesactiver,
     peutAjouter,
     roles,
+    superviseurs = [],
     provinces,
     communes,
     filters,
 }) {
-    const { flash } = usePage().props;
+    const { flash, auth, errors = {} } = usePage().props;
     const [chargement, setChargement] = useState(false);
+    const [superviseursSelectionnes, setSuperviseursSelectionnes] = useState({});
+    const superviseurConnecteId = auth?.user?.id;
 
     const [form, setForm] = useState({
         q: filters.q ?? '',
@@ -276,6 +279,53 @@ export default function Index({
         });
     };
 
+    const associerSuperviseur = (utilisateur) => {
+        const superviseurId = superviseursSelectionnes[utilisateur.id] ?? utilisateur.superviseur_id;
+
+        if (!superviseurId) {
+            return;
+        }
+
+        router.post(
+            route('utilisateurs.associer-superviseur', utilisateur.id),
+            { superviseur_id: superviseurId },
+            { preserveScroll: true },
+        );
+    };
+
+    const confirmerAffectation = (utilisateur) => {
+        const message = utilisateur.superviseur_id
+            ? `Confirmer que ${utilisateur.name} est bien affecté à votre supervision ?`
+            : `Associer ${utilisateur.name} à votre supervision et confirmer son affectation ?`;
+
+        if (!confirm(message)) {
+            return;
+        }
+
+        router.post(
+            route('utilisateurs.confirmer-affectation', utilisateur.id),
+            {},
+            { preserveScroll: true },
+        );
+    };
+
+    const confirmerEnqueteursAffectes = (superviseur) => {
+        const nombre = superviseur.enqueteurs_a_confirmer ?? 0;
+
+        if (
+            nombre === 0 ||
+            !confirm(`Confirmer les affectations des ${nombre} enquêteur(s) associés à votre compte ?`)
+        ) {
+            return;
+        }
+
+        router.post(
+            route('utilisateurs.confirmer-enqueteurs-affectes'),
+            {},
+            { preserveScroll: true },
+        );
+    };
+
     const pages = Array.from(
         {
             length: Math.max(
@@ -332,6 +382,16 @@ export default function Index({
                                 </svg>
                             </span>
                             {flash.succes}
+                        </div>
+                    )}
+                    {Object.values(errors).length > 0 && (
+                        <div
+                            role="alert"
+                            className="anim-alerte rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800"
+                        >
+                            {Object.values(errors).map((message, index) => (
+                                <p key={`${index}-${message}`}>{message}</p>
+                            ))}
                         </div>
                     )}
 
@@ -574,6 +634,7 @@ export default function Index({
                                             </th>
                                         ))}
                                         <th className="px-6 py-3 font-semibold">Portée</th>
+                                        <th className="px-6 py-3 font-semibold">Association superviseur</th>
                                         <th className="px-6 py-3 font-semibold">Statut</th>
                                         {peutModifier && (
                                             <th className="px-6 py-3 text-right font-semibold">
@@ -587,7 +648,7 @@ export default function Index({
                                     {utilisateurs.data.length === 0 ? (
                                         <tr>
                                             <td
-                                                colSpan={peutModifier ? 5 : 4}
+                                                colSpan={peutModifier ? 6 : 5}
                                                 className="px-6 py-16 text-center"
                                             >
                                                 <div className="anim-alerte mx-auto flex max-w-xs flex-col items-center gap-3 text-gray-500">
@@ -634,10 +695,112 @@ export default function Index({
                                                                 {utilisateur.name}
                                                             </p>
                                                             <p className="truncate text-xs text-gray-500">
-                                                                {utilisateur.email}
+                                                                ID #{utilisateur.id} · {utilisateur.email}
                                                             </p>
                                                         </div>
                                                     </div>
+                                                </td>
+
+                                                <td className="px-6 py-4">
+                                                    {utilisateur.role === 'enqueteur' ? (
+                                                        peutGerer ? (
+                                                            <div className="flex min-w-64 flex-col items-start gap-2">
+                                                                <select
+                                                                    value={
+                                                                        superviseursSelectionnes[utilisateur.id] ??
+                                                                        utilisateur.superviseur_id ??
+                                                                        ''
+                                                                    }
+                                                                    onChange={(event) =>
+                                                                        setSuperviseursSelectionnes((precedent) => ({
+                                                                            ...precedent,
+                                                                            [utilisateur.id]: event.target.value,
+                                                                        }))
+                                                                    }
+                                                                    className="w-full rounded-lg border-gray-200 text-xs shadow-sm focus:border-green-600 focus:ring-green-600/20"
+                                                                    aria-label={`Superviseur de ${utilisateur.name}`}
+                                                                >
+                                                                    <option value="">Choisir un superviseur</option>
+                                                                    {superviseurs.map((superviseur) => (
+                                                                        <option key={superviseur.id} value={superviseur.id}>
+                                                                            #{superviseur.id} · {superviseur.name} —{' '}
+                                                                            {LIBELLES_ROLES[superviseur.role]}
+                                                                        </option>
+                                                                    ))}
+                                                                </select>
+                                                                <div className="flex items-center gap-2">
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => associerSuperviseur(utilisateur)}
+                                                                        disabled={
+                                                                            !(superviseursSelectionnes[utilisateur.id] ??
+                                                                                utilisateur.superviseur_id)
+                                                                        }
+                                                                        className="rounded-lg bg-green-700 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-green-800 disabled:cursor-not-allowed disabled:opacity-50"
+                                                                    >
+                                                                        Associer
+                                                                    </button>
+                                                                    {utilisateur.affectation_confirmee_at && (
+                                                                        <span className="text-xs font-medium text-green-700">
+                                                                            Confirmé
+                                                                        </span>
+                                                                    )}
+                                                                </div>
+                                                            </div>
+                                                        ) : (
+                                                            <div className="space-y-2">
+                                                                {utilisateur.superviseur_responsable ? (
+                                                                    <div>
+                                                                        <p className="font-medium text-gray-800">
+                                                                            {utilisateur.superviseur_responsable.name}
+                                                                        </p>
+                                                                    </div>
+                                                                ) : (
+                                                                    <span className="text-xs text-amber-700">
+                                                                        Aucun superviseur associé
+                                                                    </span>
+                                                                )}
+                                                                {utilisateur.affectation_confirmee_at ? (
+                                                                    <span className="block text-xs font-medium text-green-700">
+                                                                        Confirmée le{' '}
+                                                                        {new Date(
+                                                                            utilisateur.affectation_confirmee_at,
+                                                                        ).toLocaleDateString('fr-FR')}
+                                                                        {utilisateur.affectation_confirmee_par
+                                                                            ? ` par ${utilisateur.affectation_confirmee_par.name}`
+                                                                            : ''}
+                                                                    </span>
+                                                                ) : utilisateur.superviseur_id ? (
+                                                                    <span className="text-xs text-amber-700">
+                                                                        En attente de confirmation
+                                                                    </span>
+                                                                ) : null}
+                                                            </div>
+                                                        )
+                                                    ) : utilisateur.est_superviseur ? (
+                                                        <div className="text-xs text-gray-600">
+                                                            <p className="font-medium">
+                                                                {utilisateur.enqueteurs_associes?.length ?? 0} enquêteur(s) associé(s)
+                                                            </p>
+                                                            {utilisateur.enqueteurs_associes?.length > 0 && (
+                                                                <details className="mt-1">
+                                                                    <summary className="cursor-pointer text-green-800">
+                                                                        Voir les identifiants
+                                                                    </summary>
+                                                                    <ul className="mt-1 space-y-0.5">
+                                                                        {utilisateur.enqueteurs_associes.map((enqueteur) => (
+                                                                            <li key={enqueteur.id}>
+                                                                                #{enqueteur.id} · {enqueteur.name}
+                                                                                {enqueteur.confirmee ? ' · Confirmé' : ' · À confirmer'}
+                                                                            </li>
+                                                                        ))}
+                                                                    </ul>
+                                                                </details>
+                                                            )}
+                                                        </div>
+                                                    ) : (
+                                                        <span className="text-gray-400">—</span>
+                                                    )}
                                                 </td>
 
                                                 <td className="px-6 py-4">
@@ -695,6 +858,66 @@ export default function Index({
                                                 {peutModifier && (
                                                     <td className="whitespace-nowrap px-6 py-4">
                                                         <div className="flex items-center justify-end gap-2">
+                                                            {utilisateur.est_superviseur &&
+                                                                Number(utilisateur.id) === Number(superviseurConnecteId) &&
+                                                                utilisateur.enqueteurs_a_confirmer > 0 && (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => confirmerEnqueteursAffectes(utilisateur)}
+                                                                        title="Confirmer les affectations de vos enquêteurs"
+                                                                        aria-label={`Confirmer les affectations de ${utilisateur.enqueteurs_a_confirmer} enquêteur(s)`}
+                                                                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-2 text-xs font-semibold text-white shadow-sm transition hover:-translate-y-0.5 hover:bg-blue-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
+                                                                    >
+                                                                        <svg
+                                                                            viewBox="0 0 24 24"
+                                                                            fill="none"
+                                                                            stroke="currentColor"
+                                                                            strokeWidth="2"
+                                                                            className="h-4 w-4"
+                                                                            aria-hidden="true"
+                                                                        >
+                                                                            <path
+                                                                                strokeLinecap="round"
+                                                                                strokeLinejoin="round"
+                                                                                d="m5 12 4 4L19 6"
+                                                                            />
+                                                                        </svg>
+                                                                        Confirmer ({utilisateur.enqueteurs_a_confirmer})
+                                                                    </button>
+                                                                )}
+                                                            {utilisateur.peut_confirmer_affectation && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => confirmerAffectation(utilisateur)}
+                                                                    title={
+                                                                        utilisateur.superviseur_id
+                                                                            ? `Valider l’affectation de ${utilisateur.name}`
+                                                                            : `Vous associer et valider ${utilisateur.name}`
+                                                                    }
+                                                                    aria-label={
+                                                                        utilisateur.superviseur_id
+                                                                            ? `Valider l’affectation de ${utilisateur.name}`
+                                                                            : `Vous associer et valider ${utilisateur.name}`
+                                                                    }
+                                                                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-2 text-xs font-semibold text-white shadow-sm transition hover:-translate-y-0.5 hover:bg-blue-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
+                                                                >
+                                                                    <svg
+                                                                        viewBox="0 0 24 24"
+                                                                        fill="none"
+                                                                        stroke="currentColor"
+                                                                        strokeWidth="2"
+                                                                        className="h-4 w-4"
+                                                                        aria-hidden="true"
+                                                                    >
+                                                                        <path
+                                                                            strokeLinecap="round"
+                                                                            strokeLinejoin="round"
+                                                                            d="m5 12 4 4L19 6"
+                                                                        />
+                                                                    </svg>
+                                                                    Confirmer
+                                                                </button>
+                                                            )}
                                                             {utilisateur.peut_modifier && (
                                                                 <Link
                                                                     href={route('utilisateurs.edit', utilisateur.id)}

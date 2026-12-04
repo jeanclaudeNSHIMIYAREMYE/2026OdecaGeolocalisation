@@ -24,6 +24,9 @@ use Laravel\Sanctum\HasApiTokens;
     'commune_id',
     'actif',
     'is_super_admin',
+    'superviseur_id',
+    'affectation_confirmee_at',
+    'affectation_confirmee_par',
 ])]
 #[Hidden(['password', 'remember_token'])]
 class User extends Authenticatable
@@ -43,7 +46,24 @@ class User extends Authenticatable
             'password' => 'hashed',
             'actif' => 'boolean',
             'is_super_admin' => 'boolean',
+            'affectation_confirmee_at' => 'datetime',
         ];
+    }
+
+    public function superviseurResponsable(): BelongsTo
+    {
+        return $this->belongsTo(self::class, 'superviseur_id');
+    }
+
+    public function affectationConfirmeePar(): BelongsTo
+    {
+        return $this->belongsTo(self::class, 'affectation_confirmee_par');
+    }
+
+    public function enqueteursAffectes(): HasMany
+    {
+        return $this->hasMany(self::class, 'superviseur_id')
+            ->where('role', 'enqueteur');
     }
 
     public function province(): BelongsTo

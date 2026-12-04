@@ -146,9 +146,17 @@ Route::middleware(['auth', 'verified', 'role:admin,superviseur_national,supervis
 
         Route::middleware('role:admin')->group(function () {
             Route::delete('/{utilisateur}', [UserController::class, 'destroy'])->name('destroy');
+            Route::post('/{utilisateur}/associer-superviseur', [UserController::class, 'associerSuperviseur'])
+                ->name('associer-superviseur');
         });
         Route::get('/export', [UserController::class, 'exporter'])->name('export');
         Route::patch('/{utilisateur}/basculer-statut', [UserController::class, 'basculerStatut'])->name('basculer-statut');
+        Route::post('/{utilisateur}/confirmer-affectation', [UserController::class, 'confirmerAffectation'])
+            ->middleware('role:superviseur_national,superviseur_provincial,superviseur_communal')
+            ->name('confirmer-affectation');
+        Route::post('/confirmer-enqueteurs-affectes', [UserController::class, 'confirmerEnqueteursAffectes'])
+            ->middleware('role:superviseur_national,superviseur_provincial,superviseur_communal')
+            ->name('confirmer-enqueteurs-affectes');
         Route::get('/{utilisateur}/modifier', [UserController::class, 'edit'])->name('edit');
         Route::put('/{utilisateur}', [UserController::class, 'update'])->name('update');
     });
