@@ -4,11 +4,11 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Models\DonneeATraiter;
+use App\Services\DonneesATraiterService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
-use Illuminate\Validation\ValidationException;
 
 class DonneesATraiterController extends Controller
 {
@@ -17,12 +17,12 @@ class DonneesATraiterController extends Controller
         $filters = $request->validate([
             'q' => ['nullable', 'string', 'max:100'],
             'type' => ['nullable', Rule::in(['parcelle', 'reponse'])],
+            'statut' => ['nullable', Rule::in(['a_traiter', 'traite', 'tous'])],
             'enqueteur_id' => [
                 'nullable',
                 'integer',
                 Rule::exists('users', 'id')
-                    ->where('role', 'enqueteur')
-                    ->where('actif', true),
+                    ->where('role', 'enqueteur'),
             ],
             'per_page' => ['nullable', Rule::in([10, 25, 50])],
         ]);
@@ -32,8 +32,13 @@ class DonneesATraiterController extends Controller
             ->with([
                 'menage:id,code_menage,nom_chef_menage,prenom_chef_menage',
                 'enqueteur:id,name',
-            ])
-            ->where('statut', 'a_traiter');
+                'validePar:id,name',
+            ]);
+
+        $statut = $filters['statut'] ?? 'a_traiter';
+        if ($statut !== 'tous') {
+            $query->where('statut', $statut);
+        }
 
         if (! empty($filters['type'])) {
             $query->where('type', $filters['type']);
@@ -84,6 +89,9 @@ class DonneesATraiterController extends Controller
                     ] : null,
                     'enqueteur_id' => $donnee->enqueteur_id,
                     'enqueteur' => $donnee->enqueteur?->name,
+                    'valide_par' => $donnee->validePar?->only(['id', 'name']),
+                    'statut' => $donnee->statut,
+                    'traite_at' => $donnee->traite_at?->toIso8601String(),
                     'payload' => $donnee->payload,
                     'created_at' => $donnee->created_at?->toIso8601String(),
                 ])
@@ -102,7 +110,10 @@ class DonneesATraiterController extends Controller
         ]);
     }
 
-    public function confirmer(Request $request): JsonResponse
+    public function confirmer(
+        Request $request,
+        DonneesATraiterService $service,
+    ): JsonResponse
     {
         $donneesValidees = $request->validate([
             'donnee_ids' => ['required', 'array', 'min:1', 'max:500'],
@@ -118,91 +129,11 @@ class DonneesATraiterController extends Controller
         $donneeIds = array_map('intval', $donneesValidees['donnee_ids']);
         $enqueteurId = (int) $donneesValidees['enqueteur_id'];
 
-        $nombreTraite = DB::transaction(function () use ($donneeIds, $enqueteurId): int {
-            $donneesEnAttente = DonneeATraiter::query()
-                ->whereIn('id', $donneeIds)
-                ->orderBy('id')
-                ->lockForUpdate()
-                ->get();
-
-            if ($donneesEnAttente->count() !== count($donneeIds)) {
-                throw ValidationException::withMessages([
-                    'donnee_ids' => ['Une ou plusieurs données sélectionnées sont introuvables.'],
-                ]);
-            }
-
-            if ($donneesEnAttente->contains(
-                fn (DonneeATraiter $donnee): bool => $donnee->statut !== 'a_traiter'
-            )) {
-                throw ValidationException::withMessages([
-                    'donnee_ids' => ['Une ou plusieurs données sélectionnées ont déjà été traitées.'],
-                ]);
-            }
-
-            if ($donneesEnAttente->contains(
-                fn (DonneeATraiter $donnee): bool => (int) $donnee->enqueteur_id !== $enqueteurId
-            )) {
-                throw ValidationException::withMessages([
-                    'donnee_ids' => ['Sélectionnez uniquement des données prévues pour le même enquêteur.'],
-                ]);
-            }
-
-            foreach ($donneesEnAttente->groupBy('type') as $type => $groupe) {
-                $tableSource = match ($type) {
-                    'parcelle' => 'parcelles',
-                    'reponse' => 'reponses_questionnaire',
-                    default => throw ValidationException::withMessages([
-                        'donnee_ids' => ['Le type d’une donnée sélectionnée est invalide.'],
-                    ]),
-                };
-                $sourceIds = $groupe->pluck('source_id')
-                    ->map(fn ($id): int => (int) $id)
-                    ->all();
-                $sources = DB::table($tableSource)
-                    ->whereIn('id', $sourceIds)
-                    ->orderBy('id')
-                    ->lockForUpdate()
-                    ->get()
-                    ->keyBy('id');
-
-                if ($sources->count() !== count($sourceIds)) {
-                    throw ValidationException::withMessages([
-                        'donnee_ids' => ['Une donnée source a été supprimée depuis sa mise en attente.'],
-                    ]);
-                }
-
-                foreach ($groupe as $donnee) {
-                    $source = $sources->get((int) $donnee->source_id);
-
-                    if ($source->enqueteur_id !== null) {
-                        throw ValidationException::withMessages([
-                            'donnee_ids' => ['Une donnée source a déjà été attribuée. Le lot n’a pas été traité.'],
-                        ]);
-                    }
-
-                    $miseAJour = DB::table($tableSource)
-                        ->where('id', $donnee->source_id)
-                        ->whereNull('enqueteur_id')
-                        ->update([
-                            'enqueteur_id' => $enqueteurId,
-                            'updated_at' => now(),
-                        ]);
-
-                    if ($miseAJour !== 1) {
-                        throw ValidationException::withMessages([
-                            'donnee_ids' => ['Une donnée source a changé. Le lot n’a pas été traité.'],
-                        ]);
-                    }
-
-                    $donnee->update([
-                        'statut' => 'traite',
-                        'traite_at' => now(),
-                    ]);
-                }
-            }
-
-            return $donneesEnAttente->count();
-        });
+        $nombreTraite = $service->confirmer(
+            $donneeIds,
+            $enqueteurId,
+            (int) $request->user()->id,
+        );
 
         return response()->json([
             'success' => true,

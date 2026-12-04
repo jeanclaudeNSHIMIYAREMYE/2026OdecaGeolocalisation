@@ -284,7 +284,10 @@ class DonneesAAttribuerTest extends TestCase
         $this->getJson('/api/v1/admin/donnees-a-traiter')
             ->assertForbidden();
 
-        $admin = User::factory()->create(['role' => 'admin']);
+        $admin = User::factory()->create([
+            'role' => 'admin',
+            'actif' => true,
+        ]);
         Sanctum::actingAs($admin);
 
         $this->getJson('/api/v1/admin/donnees-a-traiter')
@@ -327,6 +330,12 @@ class DonneesAAttribuerTest extends TestCase
             'id' => $donneeIds[0],
             'statut' => 'traite',
         ]);
+
+        $this->getJson('/api/v1/admin/donnees-a-traiter?statut=tous')
+            ->assertOk()
+            ->assertJsonPath('data.0.statut', 'traite')
+            ->assertJsonPath('data.0.valide_par.id', $admin->id)
+            ->assertJsonStructure(['data' => [['statut', 'traite_at']]]);
     }
 
     public function test_it_rejects_out_of_assignment_records_without_partially_updating_the_batch(): void
@@ -405,7 +414,10 @@ class DonneesAAttribuerTest extends TestCase
             'zone_id' => $zone->id,
             'nom' => "Colline {$compteur}",
         ]);
-        $enqueteur = User::factory()->create(['role' => 'enqueteur']);
+        $enqueteur = User::factory()->create([
+            'role' => 'enqueteur',
+            'actif' => true,
+        ]);
         $enqueteur->collines()->attach($colline->id);
 
         $menage = Menage::withoutGlobalScopes()->create([

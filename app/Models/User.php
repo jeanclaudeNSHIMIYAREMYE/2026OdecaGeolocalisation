@@ -173,6 +173,38 @@ class User extends Authenticatable
                         $q->where('role', 'enqueteur')
                             ->whereHas('collines.zone.commune', function ($commune) use ($utilisateur) {
                                 $commune->where('province_id', $utilisateur->province_id);
+                            })
+                            ->orWhere(function ($q) use ($utilisateur) {
+                                $q->where('role', 'enqueteur')
+                                    ->whereHas('superviseurResponsable', function ($superviseur) use ($utilisateur) {
+                                        $superviseur
+                                            ->where('role', 'superviseur_communal')
+                                            ->where(function ($territoire) use ($utilisateur) {
+                                                $territoire
+                                                    ->where('province_id', $utilisateur->province_id)
+                                                    ->orWhereHas(
+                                                        'commune',
+                                                        fn ($commune) => $commune->where(
+                                                            'province_id',
+                                                            $utilisateur->province_id,
+                                                        ),
+                                                    )
+                                                    ->orWhereHas(
+                                                        'communes',
+                                                        fn ($communes) => $communes->where(
+                                                            'province_id',
+                                                            $utilisateur->province_id,
+                                                        ),
+                                                    )
+                                                    ->orWhereHas(
+                                                        'collines.zone.commune',
+                                                        fn ($commune) => $commune->where(
+                                                            'province_id',
+                                                            $utilisateur->province_id,
+                                                        ),
+                                                    );
+                                            });
+                                    });
                             });
                     });
             }),

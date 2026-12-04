@@ -314,7 +314,7 @@ export default function Index({
 
         if (
             nombre === 0 ||
-            !confirm(`Confirmer les affectations des ${nombre} enquêteur(s) associés à votre compte ?`)
+            !confirm(`Confirmer les affectations des ${nombre} enquêteur(s) de votre périmètre ?`)
         ) {
             return;
         }
@@ -864,8 +864,8 @@ export default function Index({
                                                                     <button
                                                                         type="button"
                                                                         onClick={() => confirmerEnqueteursAffectes(utilisateur)}
-                                                                        title="Confirmer les affectations de vos enquêteurs"
-                                                                        aria-label={`Confirmer les affectations de ${utilisateur.enqueteurs_a_confirmer} enquêteur(s)`}
+                                                                        title="Confirmer les affectations des enquêteurs de votre périmètre"
+                                                                        aria-label={`Confirmer les affectations de ${utilisateur.enqueteurs_a_confirmer} enquêteur(s) de votre périmètre`}
                                                                         className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-2 text-xs font-semibold text-white shadow-sm transition hover:-translate-y-0.5 hover:bg-blue-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
                                                                     >
                                                                         <svg

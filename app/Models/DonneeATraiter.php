@@ -17,6 +17,7 @@ class DonneeATraiter extends Model
         'payload',
         'statut',
         'traite_at',
+        'traite_par_id',
     ];
 
     protected $casts = [
@@ -32,5 +33,10 @@ class DonneeATraiter extends Model
     public function enqueteur(): BelongsTo
     {
         return $this->belongsTo(User::class, 'enqueteur_id');
+    }
+
+    public function validePar(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'traite_par_id');
     }
 }

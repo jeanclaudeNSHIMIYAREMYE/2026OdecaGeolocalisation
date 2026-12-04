@@ -7,8 +7,10 @@ use App\Models\Commune;
 use App\Models\Province;
 use App\Models\User;
 use App\Models\Zone;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -53,11 +55,7 @@ public function index(Request $request): Response
         'enqueteur',
     ];
 
-    $query = User::visiblePour($request->user());
-
-    if (in_array($request->user()->role, ['superviseur_provincial', 'superviseur_communal'], true)) {
-        $query->orWhere('id', $request->user()->id);
-    }
+    $query = $this->utilisateursVisiblesPour($request->user());
 
     $query
         ->select([
@@ -167,14 +165,10 @@ public function index(Request $request): Response
                 && $cible->actif
                 && $cible->affectation_confirmee_at === null
                 && $request->user()->estSuperviseur()
-                && (
-                    (int) $cible->superviseur_id === (int) $request->user()->id
-                    ? $this->superviseurCouvreCollines($request->user(), $cible->collinesIds())
-                    : ($cible->superviseur_id === null
-                        && $this->superviseurPeutAffecterEnqueteur(
-                            $request->user(),
-                            $cible->collinesIds(),
-                        ))
+                && $this->superviseurPeutConfirmerEnqueteur(
+                    $request->user(),
+                    $cible,
+                    $cible->collinesIds(),
                 ),
         );
         $cible->setAttribute(
@@ -186,12 +180,22 @@ public function index(Request $request): Response
             $cible->superviseurResponsable?->only(['id', 'name', 'role']),
         );
         $enqueteursAssocies = $cible->enqueteursAffectes;
+        $enqueteursAConfirmer = (int) $enqueteursAssocies
+            ->where('actif', true)
+            ->whereNull('affectation_confirmee_at')
+            ->count();
+
+        if (
+            $cible->estSuperviseur()
+            && (int) $cible->id === (int) $request->user()->id
+            && $cible->role === 'superviseur_provincial'
+        ) {
+            $enqueteursAConfirmer = $this->enqueteursAConfirmerPour($cible)->count();
+        }
+
         $cible->setAttribute(
             'enqueteurs_a_confirmer',
-            $enqueteursAssocies
-                ->where('actif', true)
-                ->whereNull('affectation_confirmee_at')
-                ->count(),
+            $enqueteursAConfirmer,
         );
         $cible->setAttribute(
             'enqueteurs_associes',
@@ -434,12 +438,18 @@ public function index(Request $request): Response
 
         $nouvelleAffectation = DB::transaction(function () use ($request, $utilisateur): bool {
             $enqueteur = User::query()->lockForUpdate()->findOrFail($utilisateur->id);
+            $collinesEnqueteur = $enqueteur->collinesIds();
 
             if (
                 $enqueteur->superviseur_id !== null
                 && (int) $enqueteur->superviseur_id !== (int) $request->user()->id
+                && ! $this->superviseurPeutConfirmerEnqueteur(
+                    $request->user(),
+                    $enqueteur,
+                    $collinesEnqueteur,
+                )
             ) {
-                abort(403, 'Vous ne pouvez confirmer que les enquêteurs qui vous sont associés.');
+                abort(403, 'Vous ne pouvez confirmer que les enquêteurs de votre périmètre.');
             }
 
             if (! $enqueteur->actif) {
@@ -454,25 +464,25 @@ public function index(Request $request): Response
                 ]);
             }
 
-            $collinesEnqueteur = $enqueteur->collinesIds();
-            $perimetreValide = $this->superviseurCouvreCollines($request->user(), $collinesEnqueteur)
-                && (
-                    $enqueteur->superviseur_id !== null
-                    || $this->superviseurPeutAffecterEnqueteur($request->user(), $collinesEnqueteur)
-                );
-
-            if (! $perimetreValide) {
+            if (! $this->superviseurPeutConfirmerEnqueteur(
+                $request->user(),
+                $enqueteur,
+                $collinesEnqueteur,
+            )) {
                 throw ValidationException::withMessages([
                     'affectation' => 'Le périmètre de cet enquêteur ne correspond plus au vôtre. Contactez l’administration.',
                 ]);
             }
 
             $nouvelleAffectation = $enqueteur->superviseur_id === null;
-            $enqueteur->update([
-                'superviseur_id' => $request->user()->id,
+            $attributs = [
                 'affectation_confirmee_at' => now(),
                 'affectation_confirmee_par' => $request->user()->id,
-            ]);
+            ];
+            if ($nouvelleAffectation) {
+                $attributs['superviseur_id'] = $request->user()->id;
+            }
+            $enqueteur->update($attributs);
 
             return $nouvelleAffectation;
         });
@@ -491,13 +501,7 @@ public function index(Request $request): Response
         abort_unless($superviseur->estSuperviseur(), 403);
 
         $nombreConfirme = DB::transaction(function () use ($superviseur): int {
-            $enqueteurs = User::query()
-                ->where('role', 'enqueteur')
-                ->where('superviseur_id', $superviseur->id)
-                ->where('actif', true)
-                ->whereNull('affectation_confirmee_at')
-                ->lockForUpdate()
-                ->get();
+            $enqueteurs = $this->enqueteursAConfirmerPour($superviseur, true);
 
             if ($enqueteurs->isEmpty()) {
                 throw ValidationException::withMessages([
@@ -508,7 +512,7 @@ public function index(Request $request): Response
             $horsPerimetre = $enqueteurs
                 ->filter(fn (User $enqueteur): bool => ! $this->superviseurCouvreCollines(
                     $superviseur,
-                    $enqueteur->collinesIds(),
+                    $this->collinesPourConfirmation($enqueteur),
                 ))
                 ->pluck('id');
 
@@ -522,6 +526,7 @@ public function index(Request $request): Response
             $dateConfirmation = now();
             foreach ($enqueteurs as $enqueteur) {
                 $enqueteur->update([
+                    'superviseur_id' => $enqueteur->superviseur_id ?? $superviseur->id,
                     'affectation_confirmee_at' => $dateConfirmation,
                     'affectation_confirmee_par' => $superviseur->id,
                 ]);
@@ -566,7 +571,7 @@ public function index(Request $request): Response
     {
         $this->authorize('viewAny', User::class);
 
-        $utilisateurs = User::visiblePour($request->user())
+        $utilisateurs = $this->utilisateursVisiblesPour($request->user())
             ->with([
                 'province:id,nom',
                 'commune:id,nom,province_id',
@@ -576,7 +581,7 @@ public function index(Request $request): Response
                 'collines:id,nom,zone_id',
                 'collines.zone.commune.province',
             ])
-            ->whereIn('role', ['superviseur_national', 'superviseur_provincial', 'superviseur_communal', 'enqueteur'])
+            ->whereIn('role', ['admin', 'superviseur_national', 'superviseur_provincial', 'superviseur_communal', 'enqueteur'])
             ->when(trim((string) $request->query('q', '')) !== '', function ($query) use ($request) {
                 $recherche = trim((string) $request->query('q', ''));
                 $query->where(function ($q) use ($recherche) {
@@ -865,6 +870,17 @@ public function index(Request $request): Response
         return $donnees;
     }
 
+    private function utilisateursVisiblesPour(User $utilisateur): Builder
+    {
+        return User::query()->where(function (Builder $query) use ($utilisateur): void {
+            $query->visiblePour($utilisateur);
+
+            if (in_array($utilisateur->role, ['superviseur_provincial', 'superviseur_communal'], true)) {
+                $query->orWhere('id', $utilisateur->id);
+            }
+        });
+    }
+
     private function superviseurPeutAffecterEnqueteur(User $superviseur, array $collinesIds): bool
     {
         if (! $this->superviseurCouvreCollines($superviseur, $collinesIds)) {
@@ -891,6 +907,172 @@ public function index(Request $request): Response
             ->whereIn('role', $rolesPlusLocaux)
             ->get()
             ->contains(fn (User $candidat): bool => $this->superviseurCouvreCollines($candidat, $collinesIds));
+    }
+
+    private function superviseurPeutConfirmerEnqueteur(
+        User $superviseur,
+        User $enqueteur,
+        ?array $collinesIds = null,
+    ): bool {
+        $collinesIds ??= $enqueteur->collinesIds();
+        $collinesIds = $this->collinesPourConfirmation($enqueteur, $collinesIds);
+
+        if (! $this->superviseurCouvreCollines($superviseur, $collinesIds)) {
+            return false;
+        }
+
+        if ((int) $enqueteur->superviseur_id === (int) $superviseur->id) {
+            return true;
+        }
+
+        if ($enqueteur->superviseur_id === null) {
+            return $superviseur->role === 'superviseur_provincial'
+                || $this->superviseurPeutAffecterEnqueteur($superviseur, $collinesIds);
+        }
+
+        if ($superviseur->role !== 'superviseur_provincial') {
+            return false;
+        }
+
+        $responsable = $enqueteur->superviseurResponsable;
+
+        return $responsable?->role === 'superviseur_communal';
+    }
+
+    private function collinesPourConfirmation(User $enqueteur, ?array $collinesIds = null): array
+    {
+        $collinesIds ??= $enqueteur->collinesIds();
+        if ($collinesIds !== []) {
+            return $collinesIds;
+        }
+
+        $communesIds = $enqueteur->communesIds();
+        if ($communesIds !== []) {
+            return Colline::query()
+                ->whereHas('zone', fn ($zone) => $zone->whereIn('commune_id', $communesIds))
+                ->pluck('id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+        }
+
+        if ($enqueteur->province_id !== null) {
+            return Colline::query()
+                ->whereHas(
+                    'zone.commune',
+                    fn ($commune) => $commune->where('province_id', $enqueteur->province_id),
+                )
+                ->pluck('id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+        }
+
+        if ($enqueteur->superviseur_id !== null) {
+            $responsable = $enqueteur->superviseurResponsable;
+            $collinesResponsable = $responsable?->role === 'superviseur_communal'
+                ? $responsable->collinesIdsAutorisees()
+                : [];
+
+            if ($collinesResponsable !== []) {
+                return $collinesResponsable;
+            }
+        }
+
+        return [];
+    }
+
+    private function enqueteursAConfirmerPour(
+        User $superviseur,
+        bool $verrouiller = false,
+    ): Collection {
+        $query = User::query()
+            ->where('role', 'enqueteur')
+            ->where('actif', true)
+            ->whereNull('affectation_confirmee_at')
+            ->where(function ($enqueteurs) use ($superviseur): void {
+                $enqueteurs->where('superviseur_id', $superviseur->id);
+
+                if ($superviseur->role === 'superviseur_provincial' && $superviseur->province_id !== null) {
+                    $enqueteurs->orWhere(function ($enqueteursDuTerritoire) use ($superviseur): void {
+                        $enqueteursDuTerritoire
+                            ->where(function ($territoire) use ($superviseur): void {
+                                $territoire
+                                    ->where('province_id', $superviseur->province_id)
+                                    ->orWhereHas(
+                                        'commune',
+                                        fn ($commune) => $commune->where(
+                                            'province_id',
+                                            $superviseur->province_id,
+                                        ),
+                                    )
+                                    ->orWhereHas(
+                                        'communes',
+                                        fn ($communes) => $communes->where(
+                                            'province_id',
+                                            $superviseur->province_id,
+                                        ),
+                                    )
+                                    ->orWhereHas(
+                                        'collines.zone.commune',
+                                        fn ($commune) => $commune->where(
+                                            'province_id',
+                                            $superviseur->province_id,
+                                        ),
+                                    );
+                            })
+                            ->orWhere(function ($enqueteurAssocieCommunal) use ($superviseur): void {
+                                $enqueteurAssocieCommunal
+                                    ->whereHas(
+                                        'superviseurResponsable',
+                                        function ($responsable) use ($superviseur): void {
+                                            $responsable
+                                                ->where('role', 'superviseur_communal')
+                                                ->where(function ($territoire) use ($superviseur): void {
+                                                    $territoire
+                                                        ->where('province_id', $superviseur->province_id)
+                                                        ->orWhereHas(
+                                                            'commune',
+                                                            fn ($commune) => $commune->where(
+                                                                'province_id',
+                                                                $superviseur->province_id,
+                                                            ),
+                                                        )
+                                                        ->orWhereHas(
+                                                            'communes',
+                                                            fn ($communes) => $communes->where(
+                                                                'province_id',
+                                                                $superviseur->province_id,
+                                                            ),
+                                                        )
+                                                        ->orWhereHas(
+                                                            'collines.zone.commune',
+                                                            fn ($commune) => $commune->where(
+                                                                'province_id',
+                                                                $superviseur->province_id,
+                                                            ),
+                                                        );
+                                                });
+                                        },
+                                    );
+                            });
+                    });
+                }
+            })
+            ->with('superviseurResponsable')
+            ->orderBy('id');
+
+        if ($verrouiller) {
+            $query->lockForUpdate();
+        }
+
+        $enqueteurs = $query->get();
+        if ($superviseur->role !== 'superviseur_provincial') {
+            return $enqueteurs;
+        }
+
+        return $enqueteurs
+            ->filter(fn (User $enqueteur): bool => (int) $enqueteur->superviseur_id === (int) $superviseur->id
+                || $this->superviseurPeutConfirmerEnqueteur($superviseur, $enqueteur))
+            ->values();
     }
 
     private function superviseurCouvreCollines(User $superviseur, array $collinesIds): bool

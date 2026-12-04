@@ -8,6 +8,7 @@ use App\Http\Controllers\MenageImportController;
 use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\RapportController;
 use App\Http\Controllers\StatistiqueController;
+use App\Http\Controllers\SuiviEnqueteursController;
 use App\Http\Controllers\SuiviMenagesController;
 use App\Http\Controllers\SuiviMenagesExportController;
 use App\Http\Controllers\UserController;
@@ -81,6 +82,22 @@ Route::middleware(['auth', 'verified'])
         Route::get('/export/csv', [SuiviMenagesExportController::class, 'csv'])->name('csv');
         Route::get('/export/pdf', [SuiviMenagesExportController::class, 'pdf'])->name('pdf');
         Route::get('/export/geojson', [SuiviMenagesExportController::class, 'geojson'])->name('geojson');
+    });
+
+Route::middleware(['auth', 'verified', 'role:admin,superviseur_national,superviseur_provincial,superviseur_communal'])
+    ->prefix('suivi-enqueteurs')
+    ->name('suivi-enqueteurs.')
+    ->group(function () {
+        Route::get('/', [SuiviEnqueteursController::class, 'index'])->name('index');
+        Route::get('/{enqueteur}', [SuiviEnqueteursController::class, 'show'])
+            ->whereNumber('enqueteur')
+            ->name('show');
+        Route::post('/{enqueteur}/donnees/{donnee}/confirmer', [SuiviEnqueteursController::class, 'confirmer'])
+            ->whereNumber(['enqueteur', 'donnee'])
+            ->name('donnees.confirmer');
+        Route::post('/{enqueteur}/donnees/{donnee}/reouvrir', [SuiviEnqueteursController::class, 'reouvrir'])
+            ->whereNumber(['enqueteur', 'donnee'])
+            ->name('donnees.reouvrir');
     });
 
 Route::middleware(['auth', 'verified'])

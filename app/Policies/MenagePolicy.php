@@ -69,11 +69,19 @@ class MenagePolicy
 
     public function updateParcelle(User $utilisateur, Menage $menage): bool
     {
-        return $utilisateur->estAdmin()
-            || in_array($utilisateur->role, [
-                'superviseur_provincial',
-                'superviseur_communal',
-            ], true);
+        if ($utilisateur->estAdmin()) {
+            return true;
+        }
+
+        if (in_array($utilisateur->role, [
+            'superviseur_provincial',
+            'superviseur_communal',
+        ], true)) {
+            return true;
+        }
+
+        return $utilisateur->role === 'superviseur_national'
+            && $menage->source === 'terrain';
     }
 
     public function deleteReponse(User $utilisateur, Menage $menage): bool

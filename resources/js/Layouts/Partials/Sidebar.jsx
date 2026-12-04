@@ -291,12 +291,24 @@ function ContenuNavigation({ user, onNavigate }) {
                 Suivi caféiculteurs
             </LienNav>
 
+            {role !== 'enqueteur' && (
+                <LienNav
+                    href={route('suivi-enqueteurs.index')}
+                    actif={route().current('suivi-enqueteurs.*')}
+                    icon="suivi"
+                    onNavigate={onNavigate}
+                    ordre={5}
+                >
+                    Suivi enquêteurs
+                </LienNav>
+            )}
+
             <LienNav
                 href={route('statistiques.index')}
                 actif={route().current('statistiques.*')}
                 icon="statistiques"
                 onNavigate={onNavigate}
-                ordre={5}
+                ordre={6}
             >
                 Statistiques
             </LienNav>

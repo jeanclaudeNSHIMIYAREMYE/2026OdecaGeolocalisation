@@ -131,6 +131,106 @@ class ConfirmationAffectationEnqueteurTest extends TestCase
         }
     }
 
+    public function test_provincial_supervisor_can_confirm_investigators_linked_to_a_communal_supervisor_in_their_province(): void
+    {
+        $colline = $this->creerColline();
+        $colline->load('zone.commune');
+        $superviseurProvincial = User::factory()->create([
+            'role' => 'superviseur_provincial',
+            'province_id' => $colline->zone->commune->province_id,
+            'actif' => true,
+        ]);
+        $superviseurCommunal = User::factory()->create([
+            'role' => 'superviseur_communal',
+            'actif' => true,
+        ]);
+        $superviseurCommunal->collines()->attach($colline->id);
+
+        $enqueteurs = collect([
+            'A Enquêteur communal de la province',
+            'B Enquêteur communal de la province',
+        ])->map(function (string $nom, int $index) use ($superviseurCommunal, $colline) {
+            $enqueteur = User::factory()->create([
+                'name' => $nom,
+                'role' => 'enqueteur',
+                'superviseur_id' => $superviseurCommunal->id,
+                'actif' => true,
+            ]);
+            if ($index === 0) {
+                $enqueteur->collines()->attach($colline->id);
+            }
+
+            return $enqueteur;
+        });
+        $enqueteurSansColline = User::factory()->create([
+            'name' => 'C Enquêteur sans colline affectée',
+            'role' => 'enqueteur',
+            'province_id' => $superviseurProvincial->province_id,
+            'actif' => true,
+        ]);
+
+        $this->actingAs($superviseurProvincial)
+            ->get(route('utilisateurs.index'))
+            ->assertOk()
+            ->assertInertia(fn (Assert $page) => $page
+                ->where('utilisateurs.data', fn ($data) => collect($data)->contains(
+                    fn ($utilisateur) => $utilisateur['id'] === $enqueteurs[0]->id
+                        && $utilisateur['peut_confirmer_affectation'] === true,
+                )));
+
+        $this->actingAs($superviseurProvincial)
+            ->get(route('utilisateurs.index'))
+            ->assertOk()
+            ->assertInertia(fn (Assert $page) => $page
+                ->where('utilisateurs.data', fn ($data) => collect($data)->contains(
+                    fn ($utilisateur) => $utilisateur['id'] === $enqueteurs[1]->id
+                        && $utilisateur['peut_confirmer_affectation'] === true,
+                )));
+
+        $this->actingAs($superviseurProvincial)
+            ->get(route('utilisateurs.index'))
+            ->assertOk()
+            ->assertInertia(fn (Assert $page) => $page
+                ->where('utilisateurs.data', fn ($data) => collect($data)->contains(
+                    fn ($utilisateur) => $utilisateur['id'] === $enqueteurSansColline->id
+                        && $utilisateur['peut_confirmer_affectation'] === true,
+                )));
+
+        $this->actingAs($superviseurProvincial)
+            ->post(route('utilisateurs.confirmer-affectation', $enqueteurs[0]))
+            ->assertSessionHas('succes');
+
+        $this->assertDatabaseHas('users', [
+            'id' => $enqueteurs[0]->id,
+            'superviseur_id' => $superviseurCommunal->id,
+            'affectation_confirmee_par' => $superviseurProvincial->id,
+        ]);
+
+        $this->actingAs($superviseurProvincial)
+            ->get(route('utilisateurs.index'))
+            ->assertOk()
+            ->assertInertia(fn (Assert $page) => $page
+                ->where('utilisateurs.data', fn ($data) => collect($data)->contains(
+                    fn ($utilisateur) => $utilisateur['id'] === $superviseurProvincial->id
+                        && $utilisateur['enqueteurs_a_confirmer'] === 2,
+                )));
+
+        $this->actingAs($superviseurProvincial)
+            ->post(route('utilisateurs.confirmer-enqueteurs-affectes'))
+            ->assertSessionHas('succes');
+
+        $this->assertDatabaseHas('users', [
+            'id' => $enqueteurs[1]->id,
+            'superviseur_id' => $superviseurCommunal->id,
+            'affectation_confirmee_par' => $superviseurProvincial->id,
+        ]);
+        $this->assertDatabaseHas('users', [
+            'id' => $enqueteurSansColline->id,
+            'superviseur_id' => $superviseurProvincial->id,
+            'affectation_confirmee_par' => $superviseurProvincial->id,
+        ]);
+    }
+
     public function test_supervisor_cannot_confirm_an_investigator_assigned_to_another_supervisor(): void
     {
         $superviseurA = User::factory()->create([
@@ -275,18 +375,32 @@ class ConfirmationAffectationEnqueteurTest extends TestCase
                 ->where('utilisateurs.data.0.id', $enqueteurCommunal->id)
                 ->where('utilisateurs.data.0.peut_confirmer_affectation', true));
 
-        foreach ([$superviseurProvincialCommunal, $superviseurNational] as $superviseurPlusLarge) {
-            $this->actingAs($superviseurPlusLarge)
-                ->get(route('utilisateurs.index', ['q' => $enqueteurCommunal->name]))
-                ->assertInertia(fn (Assert $page) => $page
-                    ->where('utilisateurs.data.0.id', $enqueteurCommunal->id)
-                    ->where('utilisateurs.data.0.peut_confirmer_affectation', false));
+        $this->actingAs($superviseurProvincialCommunal)
+            ->get(route('utilisateurs.index', ['q' => $enqueteurCommunal->name]))
+            ->assertInertia(fn (Assert $page) => $page
+                ->where('utilisateurs.data.0.id', $enqueteurCommunal->id)
+                ->where('utilisateurs.data.0.peut_confirmer_affectation', true));
 
-            $this->actingAs($superviseurPlusLarge)
-                ->from(route('utilisateurs.index'))
-                ->post(route('utilisateurs.confirmer-affectation', $enqueteurCommunal))
-                ->assertSessionHasErrors('affectation');
-        }
+        $this->actingAs($superviseurProvincialCommunal)
+            ->post(route('utilisateurs.confirmer-affectation', $enqueteurCommunal))
+            ->assertSessionHas('succes');
+
+        $this->assertDatabaseHas('users', [
+            'id' => $enqueteurCommunal->id,
+            'superviseur_id' => $superviseurProvincialCommunal->id,
+            'affectation_confirmee_par' => $superviseurProvincialCommunal->id,
+        ]);
+
+        $this->actingAs($superviseurNational)
+            ->get(route('utilisateurs.index', ['q' => $enqueteurCommunal->name]))
+            ->assertInertia(fn (Assert $page) => $page
+                ->where('utilisateurs.data.0.id', $enqueteurCommunal->id)
+                ->where('utilisateurs.data.0.peut_confirmer_affectation', false));
+
+        $this->actingAs($superviseurNational)
+            ->withHeader('Accept', 'application/json')
+            ->post(route('utilisateurs.confirmer-affectation', $enqueteurCommunal))
+            ->assertForbidden();
 
         $this->actingAs($superviseurProvincial)
             ->get(route('utilisateurs.index', ['q' => $enqueteurProvincial->name]))
@@ -301,7 +415,6 @@ class ConfirmationAffectationEnqueteurTest extends TestCase
                 ->where('utilisateurs.data.0.peut_confirmer_affectation', true));
 
         foreach ([
-            [$superviseurCommunal, $enqueteurCommunal],
             [$superviseurProvincial, $enqueteurProvincial],
             [$superviseurNational, $enqueteurNational],
         ] as [$superviseur, $enqueteur]) {
