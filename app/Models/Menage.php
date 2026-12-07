@@ -397,7 +397,7 @@ public function calculerStatutAvecContexte(
         : 'en_attente';
 }
 
-private function questionnaireEstCompletAvecContexte(
+public function questionnaireEstCompletAvecContexte(
     Collection $questions,
     Collection $reponses
 ): bool {

@@ -7,6 +7,37 @@ use Tests\TestCase;
 
 class MenageStatutTest extends TestCase
 {
+    public function test_completed_questionnaire_is_countable_as_a_visit_without_parcels(): void
+    {
+        $questions = collect([
+            (object) ['id' => 1, 'code' => 'possede_vergers_cafe', 'obligatoire' => true],
+            (object) ['id' => 2, 'code' => 'effectif_vergers', 'obligatoire' => true],
+            (object) ['id' => 3, 'code' => 'effectif_sous_vergers', 'obligatoire' => true],
+        ]);
+        $reponses = collect([
+            (object) ['question_id' => 1, 'valeur' => 'Oui'],
+            (object) ['question_id' => 2, 'valeur' => '1'],
+            (object) ['question_id' => 3, 'valeur' => '0'],
+        ]);
+        $menage = new Menage(['statut' => 'en_attente']);
+
+        $this->assertTrue($menage->questionnaireEstCompletAvecContexte($questions, $reponses));
+    }
+
+    public function test_questionnaire_with_a_missing_required_answer_is_not_a_completed_visit(): void
+    {
+        $questions = collect([
+            (object) ['id' => 1, 'code' => 'possede_vergers_cafe', 'obligatoire' => true],
+            (object) ['id' => 2, 'code' => 'effectif_vergers', 'obligatoire' => true],
+        ]);
+        $reponses = collect([
+            (object) ['question_id' => 1, 'valeur' => 'Oui'],
+        ]);
+        $menage = new Menage;
+
+        $this->assertFalse($menage->questionnaireEstCompletAvecContexte($questions, $reponses));
+    }
+
     public function test_zero_vergers_and_a_registered_sub_verger_completes_the_household(): void
     {
         $questions = collect([

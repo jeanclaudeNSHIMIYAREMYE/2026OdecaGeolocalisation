@@ -783,6 +783,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
                 'menages.id',
                 'menages.colline_id',
                 'menages.source',
+                'menages.statut',
                 'collines.nom as colline_nom',
                 'zones.nom as zone_nom',
                 'communes.nom as commune_nom',
@@ -833,8 +834,33 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
             });
 
         $agregats = ['collines' => []];
+        $questionnaireActif = DB::table('questionnaire_versions')
+            ->where('actif', true)
+            ->first();
+        $questionsQuestionnaire = $questionnaireActif
+            ? DB::table('questions')
+                ->where('questionnaire_version_id', $questionnaireActif->id)
+                ->get()
+            : collect();
+        $questionIds = $questionsQuestionnaire->pluck('id')->all();
+        $evaluateurQuestionnaire = new Menage;
 
-        $menages->chunkById(10000, function ($groupe) use (&$agregats): void {
+        $menages->chunkById(10000, function ($groupe) use (
+            &$agregats,
+            $questionsQuestionnaire,
+            $questionIds,
+            $evaluateurQuestionnaire
+        ): void {
+            $menagesPreEnregistres = $groupe->where('source', 'pre_enregistre');
+            $reponsesParMenage = $menagesPreEnregistres->isEmpty() || $questionIds === []
+                ? collect()
+                : DB::table('reponses_questionnaire')
+                    ->whereIn('menage_id', $menagesPreEnregistres->pluck('id'))
+                    ->whereIn('question_id', $questionIds)
+                    ->orderByDesc('id')
+                    ->get(['menage_id', 'question_id', 'valeur'])
+                    ->groupBy('menage_id');
+
             foreach ($groupe as $menage) {
                 $collineId = $menage->colline_id;
                 if ($collineId === null) {
@@ -849,6 +875,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
                         'commune' => $menage->commune_nom ?? 'Non renseignée',
                         'province' => $menage->province_nom ?? 'Non renseignée',
                         'pre_enregistres' => 0,
+                        'pre_enregistres_visites' => 0,
                         'nouveaux_terrain' => 0,
                         'parcelles_geolocalisees' => 0,
                     ];
@@ -856,6 +883,12 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
 
                 if ($menage->source === 'pre_enregistre') {
                     $agregats['collines'][$collineId]['pre_enregistres']++;
+                    if ($evaluateurQuestionnaire->questionnaireEstCompletAvecContexte(
+                        $questionsQuestionnaire,
+                        $reponsesParMenage->get($menage->id, collect())
+                    )) {
+                        $agregats['collines'][$collineId]['pre_enregistres_visites']++;
+                    }
                 } elseif ($menage->source === 'terrain') {
                     $agregats['collines'][$collineId]['nouveaux_terrain']++;
                 }
@@ -929,6 +962,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
                 'commune' => $colline->commune,
                 'province' => $colline->province,
                 'pre_enregistres' => 0,
+                'pre_enregistres_visites' => 0,
                 'nouveaux_terrain' => 0,
                 'parcelles_geolocalisees' => 0,
             ], $stats);
@@ -983,11 +1017,11 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
         $classeur = new \PhpOffice\PhpSpreadsheet\Spreadsheet;
         $feuille = $classeur->getActiveSheet();
         $feuille->setTitle('Avancement territorial');
-        $feuille->mergeCells('A1:I1');
+        $feuille->mergeCells('A1:J1');
         $feuille->setCellValue('A1', 'RAPPORT D’AVANCEMENT DU RECENSEMENT ET DE LA GÉOLOCALISATION');
-        $feuille->mergeCells('A2:I2');
+        $feuille->mergeCells('A2:J2');
         $feuille->setCellValue('A2', 'Détail des caféiculteurs et des parcelles géolocalisées par colline');
-        $feuille->mergeCells('A3:I3');
+        $feuille->mergeCells('A3:J3');
         $periode = match (true) {
             $dateDebut && $dateFin => 'du ' . date('d/m/Y', strtotime($dateDebut)) . ' au ' . date('d/m/Y', strtotime($dateFin)),
             $dateDebut => 'à partir du ' . date('d/m/Y', strtotime($dateDebut)),
@@ -1003,6 +1037,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
             'Enquêteurs affectés à la colline',
             'Superviseur(s) affecté(s) à la colline',
             'Caféiculteurs pré-enregistrés',
+            'Caféiculteurs pré-enregistrés visités (questionnaire terminé)',
             'Nouveaux caféiculteurs sur le terrain',
             'Parcelles géolocalisées (tous les caféiculteurs)',
         ], null, 'A5');
@@ -1021,6 +1056,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
                 implode(', ', $affectation['enqueteurs'] ?: ['Non affecté']),
                 implode(', ', $affectation['superviseurs'] ?: ['Non affecté']),
                 $item['pre_enregistres'],
+                $item['pre_enregistres_visites'],
                 $item['nouveaux_terrain'],
                 $item['parcelles_geolocalisees'],
             ], null, "A{$ligne}");
@@ -1030,6 +1066,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
         $collines = $syntheses['collines'];
         $total = [
             'cafeiculteurs_pre_enregistres' => array_sum(array_column($collines, 'pre_enregistres')),
+            'cafeiculteurs_pre_enregistres_visites' => array_sum(array_column($collines, 'pre_enregistres_visites')),
             'nouveaux_cafeiculteurs' => array_sum(array_column($collines, 'nouveaux_terrain')),
             'parcelles_geolocalisees' => array_sum(array_column($collines, 'parcelles_geolocalisees')),
         ];
@@ -1041,28 +1078,29 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
             '',
             '',
             $total['cafeiculteurs_pre_enregistres'],
+            $total['cafeiculteurs_pre_enregistres_visites'],
             $total['nouveaux_cafeiculteurs'],
             $total['parcelles_geolocalisees'],
         ], null, "A{$ligne}");
         $ligneNote = $ligne + 2;
-        $feuille->mergeCells("A{$ligneNote}:I{$ligneNote}");
+        $feuille->mergeCells("A{$ligneNote}:J{$ligneNote}");
         $feuille->setCellValue(
             "A{$ligneNote}",
-            'Méthodologie : les caféiculteurs sont comptés une seule fois par colline selon leur source (pré-enregistrement ou terrain). Les parcelles géolocalisées comprennent toutes les parcelles de ces caféiculteurs disposant de coordonnées GPS ou d’un polygone.',
+            'Méthodologie : les caféiculteurs sont comptés une seule fois par colline selon leur source. Un caféiculteur pré-enregistré est compté comme visité dès que toutes les questions obligatoires applicables sont répondues, même s’il ne possède aucune parcelle. Les parcelles géolocalisées comprennent toutes les parcelles disposant de coordonnées GPS ou d’un polygone.',
         );
-        $feuille->getStyle("A{$ligneNote}:I{$ligneNote}")->getAlignment()->setWrapText(true);
+        $feuille->getStyle("A{$ligneNote}:J{$ligneNote}")->getAlignment()->setWrapText(true);
 
-        $feuille->getStyle('A1:I1')->applyFromArray([
+        $feuille->getStyle('A1:J1')->applyFromArray([
             'font' => ['bold' => true, 'size' => 16, 'color' => ['rgb' => 'FFFFFF']],
             'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => '14532D']],
             'alignment' => ['vertical' => \PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER],
         ]);
-        $feuille->getStyle('A2:I2')->applyFromArray([
+        $feuille->getStyle('A2:J2')->applyFromArray([
             'font' => ['size' => 12, 'color' => ['rgb' => '374151']],
             'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => 'E8F5E9']],
         ]);
-        $feuille->getStyle('A3:I3')->getFont()->setItalic(true)->getColor()->setRGB('6B7280');
-        $feuille->getStyle('A5:I5')->applyFromArray([
+        $feuille->getStyle('A3:J3')->getFont()->setItalic(true)->getColor()->setRGB('6B7280');
+        $feuille->getStyle('A5:J5')->applyFromArray([
             'font' => ['bold' => true, 'color' => ['rgb' => 'FFFFFF']],
             'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => '1EB53A']],
             'alignment' => [
@@ -1071,7 +1109,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
                 'wrapText' => true,
             ],
         ]);
-        $feuille->getStyle("A6:I{$ligne}")->applyFromArray([
+        $feuille->getStyle("A6:J{$ligne}")->applyFromArray([
             'alignment' => ['vertical' => \PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER],
             'borders' => [
                 'bottom' => [
@@ -1081,8 +1119,8 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
             ],
         ]);
         $feuille->getStyle("E6:F{$ligne}")->getAlignment()->setWrapText(true);
-        $feuille->getStyle("G6:I{$ligne}")->getNumberFormat()->setFormatCode('#,##0');
-        $feuille->getStyle("A{$ligne}:I{$ligne}")->applyFromArray([
+        $feuille->getStyle("G6:J{$ligne}")->getNumberFormat()->setFormatCode('#,##0');
+        $feuille->getStyle("A{$ligne}:J{$ligne}")->applyFromArray([
             'font' => ['bold' => true],
             'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => 'E8F5E9']],
             'borders' => [
@@ -1092,24 +1130,24 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
                 ],
             ],
         ]);
-        $feuille->getStyle("A{$ligneNote}:I{$ligneNote}")->applyFromArray([
+        $feuille->getStyle("A{$ligneNote}:J{$ligneNote}")->applyFromArray([
             'font' => ['italic' => true, 'size' => 10, 'color' => ['rgb' => '4B5563']],
             'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => 'F3F4F6']],
         ]);
-        $feuille->getStyle("A{$ligneNote}:I{$ligneNote}")->getAlignment()->setVertical(
+        $feuille->getStyle("A{$ligneNote}:J{$ligneNote}")->getAlignment()->setVertical(
             \PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER
         );
         $feuille->getRowDimension(1)->setRowHeight(30);
         $feuille->getRowDimension(2)->setRowHeight(22);
         $feuille->getRowDimension(5)->setRowHeight(42);
         $feuille->getRowDimension($ligneNote)->setRowHeight(32);
-        $feuille->setAutoFilter('A5:I' . max(5, $ligne - 1));
+        $feuille->setAutoFilter('A5:J' . max(5, $ligne - 1));
         $feuille->freezePane('A6');
         $feuille->setShowGridLines(false);
-        foreach (['A' => 20, 'B' => 20, 'C' => 22, 'D' => 24, 'E' => 36, 'F' => 36] as $colonne => $largeur) {
+        foreach (['A' => 20, 'B' => 20, 'C' => 22, 'D' => 24, 'E' => 36, 'F' => 36, 'H' => 20] as $colonne => $largeur) {
             $feuille->getColumnDimension($colonne)->setWidth($largeur);
         }
-        foreach (range('G', 'I') as $colonne) {
+        foreach (['G', 'I', 'J'] as $colonne) {
             $feuille->getColumnDimension($colonne)->setWidth(24);
         }
         $feuille->getPageSetup()
@@ -1118,7 +1156,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
             ->setFitToWidth(1)
             ->setFitToHeight(0);
         $feuille->getPageSetup()->setRowsToRepeatAtTopByStartAndEnd(1, 5);
-        $feuille->getPageSetup()->setPrintArea("A1:I{$ligneNote}");
+        $feuille->getPageSetup()->setPrintArea("A1:J{$ligneNote}");
         $feuille->getPageMargins()->setTop(0.5)->setRight(0.3)->setLeft(0.3)->setBottom(0.5);
 
         $nomFichier = 'rapport_avancement_territorial_' . now()->format('Y-m-d_His') . '.xlsx';
