@@ -34,10 +34,7 @@ class AttribuerEnqueteurs extends Command
                 m.colline_id,
                 m.enqueteur_id
             FROM menages m
-            WHERE m.enqueteur_id IS NOT NULL
-              AND m.nom_chef_menage IS NOT NULL
-              AND m.prenom_chef_menage IS NOT NULL
-              AND NOT EXISTS (
+            WHERE NOT EXISTS (
                   SELECT 1
                   FROM menage_colline mc
                   WHERE mc.menage_id = m.id
