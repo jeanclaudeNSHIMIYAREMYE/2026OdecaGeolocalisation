@@ -61,7 +61,7 @@ class MenageStatutTest extends TestCase
         $reponses[2]->valeur = '0';
         $this->assertSame(
             'termine',
-            $menage->calculerStatutAvecContexte($questions, $reponses, 1, 1)
+            $menage->calculerStatutAvecContexte($questions, $reponses, 1, 0)
         );
 
         $reponses[1]->valeur = '0';
@@ -69,6 +69,31 @@ class MenageStatutTest extends TestCase
         $this->assertSame(
             'en_attente',
             $menage->calculerStatutAvecContexte($questions, $reponses, 0, 0)
+        );
+    }
+
+    public function test_one_registered_sub_verger_represents_multiple_declared_sub_vergers(): void
+    {
+        $questions = collect([
+            (object) ['id' => 1, 'code' => 'possede_vergers_cafe', 'obligatoire' => true],
+            (object) ['id' => 2, 'code' => 'effectif_vergers', 'obligatoire' => true],
+            (object) ['id' => 3, 'code' => 'effectif_sous_vergers', 'obligatoire' => true],
+        ]);
+        $reponses = collect([
+            (object) ['question_id' => 1, 'valeur' => 'Oui'],
+            (object) ['question_id' => 2, 'valeur' => '4'],
+            (object) ['question_id' => 3, 'valeur' => '2'],
+        ]);
+        $menage = new Menage;
+
+        $this->assertSame(
+            'termine',
+            $menage->calculerStatutAvecContexte($questions, $reponses, 5, 1)
+        );
+
+        $this->assertSame(
+            'en_attente',
+            $menage->calculerStatutAvecContexte($questions, $reponses, 4, 1)
         );
     }
 }

@@ -319,15 +319,12 @@ public function calculerStatut(): string
         ->where('type_parcelle', 'sous_verger')
         ->count();
 
-    if (
-        $vergersDeclares === 0
-        && $sousVergersDeclares > 0
-        && $sousVergersEnregistres > 0
-    ) {
-        return 'termine';
-    }
-
-    return $nombreParcelles === ($vergersDeclares + $sousVergersDeclares)
+    return $this->parcellesCorrespondentAuxDeclarations(
+        $vergersDeclares,
+        $sousVergersDeclares,
+        $nombreParcelles,
+        $sousVergersEnregistres
+    )
         ? 'termine'
         : 'en_attente';
 }
@@ -384,17 +381,28 @@ public function calculerStatutAvecContexte(
         return 'en_attente';
     }
 
-    if (
-        (int) $vergersDeclares === 0
-        && (int) $sousVergersDeclares > 0
-        && $nombreSousVergersEnregistres > 0
-    ) {
-        return 'termine';
-    }
-
-    return $nombreParcelles === ((int) $vergersDeclares + (int) $sousVergersDeclares)
+    return $this->parcellesCorrespondentAuxDeclarations(
+        (int) $vergersDeclares,
+        (int) $sousVergersDeclares,
+        $nombreParcelles,
+        $nombreSousVergersEnregistres
+    )
         ? 'termine'
         : 'en_attente';
+}
+
+private function parcellesCorrespondentAuxDeclarations(
+    int $vergersDeclares,
+    int $sousVergersDeclares,
+    int $nombreParcelles,
+    int $nombreSousVergersEnregistres
+): bool {
+    $vergersEnregistres = $nombreParcelles - $nombreSousVergersEnregistres;
+
+    return $vergersEnregistres === $vergersDeclares
+        && ($sousVergersDeclares > 0
+            ? $nombreSousVergersEnregistres > 0
+            : $nombreSousVergersEnregistres === 0);
 }
 
 public function questionnaireEstCompletAvecContexte(
