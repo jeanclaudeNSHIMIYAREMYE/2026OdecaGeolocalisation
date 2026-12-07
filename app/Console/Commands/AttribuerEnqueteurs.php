@@ -55,17 +55,8 @@ class AttribuerEnqueteurs extends Command
                     AND cu.user_id = m.enqueteur_id
                     AND u.role = \'enqueteur\'
               )
-              AND NOT EXISTS (
-                  SELECT 1 FROM menages d
-                  WHERE d.id <> m.id
-                    AND d.colline_id <> m.colline_id
-                    AND d.nom_chef_menage = m.nom_chef_menage
-                    AND d.prenom_chef_menage = m.prenom_chef_menage
-                    AND (
-                        d.date_naissance = m.date_naissance
-                        OR (d.date_naissance IS NULL AND m.date_naissance IS NULL)
-                    )
-              )
+              
+              
         ';
     }
 
