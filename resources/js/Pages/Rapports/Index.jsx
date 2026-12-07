@@ -301,6 +301,7 @@ const ICONE_TELECHARGER =
 const STYLES_FORMATS = {
     'rapports.pdf': 'bg-red-50 text-red-700 ring-red-200',
     'rapports.xlsx': 'bg-green-50 text-green-700 ring-green-200',
+    'rapports.avancement-xlsx': 'bg-green-50 text-green-700 ring-green-200',
     'rapports.csv': 'bg-emerald-50 text-emerald-800 ring-emerald-200',
     'rapports.kml': 'bg-amber-50 text-amber-700 ring-amber-200',
     'rapports.geojson': 'bg-teal-50 text-teal-700 ring-teal-200',
@@ -343,6 +344,7 @@ export default function Index({
     enqueteursColline,
     total,
     superficieTotaleHa,
+    pointsLimite = false,
 }) {
     const [recherche, setRecherche] = useState(filtres.menage ?? '');
     const [chargement, setChargement] = useState(false);
@@ -365,6 +367,7 @@ export default function Index({
 
     const exports = [
         { titre: 'Rapport général', format: 'PDF', route: 'rapports.pdf', usage: 'Direction, archivage, impression' },
+        { titre: "Rapport d'avancement territorial", format: 'Excel (.xlsx)', route: 'rapports.avancement-xlsx', usage: 'Suivi par commune, zone et colline' },
         { titre: 'Rapport analytique', format: 'Excel (.xlsx)', route: 'rapports.xlsx', usage: 'Analyse et statistiques' },
         { titre: 'Données brutes', format: 'CSV', route: 'rapports.csv', usage: 'Traitement Excel / Power BI' },
         { titre: 'Données cartographiques', format: 'KML', route: 'rapports.kml', usage: 'Google Earth' },
@@ -551,6 +554,14 @@ export default function Index({
                                 {menageCible.colline?.nom}, {menageCible.colline?.zone?.nom}, {menageCible.colline?.zone?.commune?.nom}, {menageCible.colline?.zone?.commune?.province?.nom}
                                 {' — '}{menageCible.parcelles.length} parcelle(s) affichée(s) en rouge sur la carte
                             </p>
+                        </div>
+                    )}
+
+                    {pointsLimite && (
+                        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                            La carte affiche un échantillon de 2 000 parcelles pour éviter les erreurs de chargement.
+                            Les totaux et les exports incluent toutes les parcelles correspondant aux filtres.
+                            Utilisez les filtres territoriaux ou de date pour explorer un périmètre plus précis.
                         </div>
                     )}
 

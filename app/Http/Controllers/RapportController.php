@@ -10,6 +10,7 @@ use App\Models\Province;
 use App\Models\User;
 use App\Models\Zone;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 use Inertia\Response;
 
@@ -349,9 +350,42 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
         $filtres = $request->only(['province_id', 'commune_id', 'zone_id', 'colline_id', 'enqueteur_id', 'date_debut', 'date_fin', 'menage']);
         $geographie = $this->listesGeographiques($request->user());
 
-        $parcelles = $this->parcellesFiltrees($request)->get();
+        $requeteParcelles = $this->parcellesFiltrees($request);
+        $limitePointsCarte = 2000;
+        $pointsAvecCoordonnees = (clone $requeteParcelles)
+            ->whereNotNull('latitude')
+            ->whereNotNull('longitude')
+            ->count();
 
-        $points = $parcelles->map(function (Parcelle $parcelle) {
+        $superficieTotaleHa = 0.0;
+        $pointsPolygoneSansCoordonnees = 0;
+        (clone $requeteParcelles)
+            ->whereNotNull('polygone')
+            ->select(['id', 'latitude', 'longitude', 'polygone'])
+            ->get()
+            ->each(function (Parcelle $parcelle) use (&$superficieTotaleHa, &$pointsPolygoneSansCoordonnees) {
+                $polygone = $parcelle->polygone;
+                if (! is_array($polygone) || count($polygone) < 3) {
+                    return;
+                }
+
+                $superficieTotaleHa += $this->superficieHectares($polygone) ?? 0;
+                if ($parcelle->latitude === null || $parcelle->longitude === null) {
+                    $pointsPolygoneSansCoordonnees++;
+                }
+            });
+
+        $parcellesCarte = (clone $requeteParcelles)
+            ->where(function ($query) {
+                $query->where(function ($point) {
+                    $point->whereNotNull('latitude')->whereNotNull('longitude');
+                })->orWhereNotNull('polygone');
+            })
+            ->orderBy('parcelles.id')
+            ->limit($limitePointsCarte)
+            ->get();
+
+        $points = $parcellesCarte->map(function (Parcelle $parcelle) {
             $polygone = $parcelle->polygone;
             $estPolygone = is_array($polygone) && count($polygone) >= 3;
 
@@ -424,14 +458,17 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
         ) {
             $collineSelectionnee = $geographie['collines']->firstWhere('id', (int) $collineId);
 
-            $statsParEnqueteurId = $parcelles
-                ->filter(fn($p) => ($p->enqueteur_id ?? $p->menage->enqueteur_id) !== null)
-                ->groupBy(fn($p) => $p->enqueteur_id ?? $p->menage->enqueteur_id)
-                ->map(fn($groupe) => [
-                    'menages' => $groupe->pluck('menage_id')->unique()->count(),
-                    'parcelles' => $groupe->count(),
-                    'pieds' => (int) $groupe->sum('nombre_pieds'),
-                ]);
+            $statsParEnqueteurId = (clone $requeteParcelles)
+                ->join('menages as stats_menages', 'stats_menages.id', '=', 'parcelles.menage_id')
+                ->select([])
+                ->selectRaw('COALESCE(parcelles.enqueteur_id, stats_menages.enqueteur_id) AS stats_enqueteur_id')
+                ->selectRaw('COUNT(DISTINCT parcelles.menage_id) AS menages')
+                ->selectRaw('COUNT(*) AS parcelles')
+                ->selectRaw('COALESCE(SUM(parcelles.nombre_pieds), 0) AS pieds')
+                ->whereRaw('COALESCE(parcelles.enqueteur_id, stats_menages.enqueteur_id) IS NOT NULL')
+                ->groupByRaw('COALESCE(parcelles.enqueteur_id, stats_menages.enqueteur_id)')
+                ->get()
+                ->keyBy('stats_enqueteur_id');
 
             $enqueteursColline = $this->enqueteursFiltres($filtres, $request->user())
                 ->map(function ($u) use ($statsParEnqueteurId) {
@@ -461,8 +498,9 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
             'enqueteurs' => $this->enqueteursFiltres($filtres, $request->user()),
             'collineSelectionnee' => $collineSelectionnee,
             'enqueteursColline' => $enqueteursColline,
-            'total' => $points->count(),
-            'superficieTotaleHa' => round($points->sum('superficie_ha'), 2),
+            'total' => $pointsAvecCoordonnees + $pointsPolygoneSansCoordonnees,
+            'pointsLimite' => $pointsAvecCoordonnees + $pointsPolygoneSansCoordonnees > $limitePointsCarte,
+            'superficieTotaleHa' => round($superficieTotaleHa, 2),
         ]);
     }
 
@@ -686,6 +724,404 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
         $classeur->setActiveSheetIndex(0);
 
         $nomFichier = 'rapport_analytique_' . now()->format('Y-m-d_His') . '.xlsx';
+
+        return response()->streamDownload(function () use ($classeur) {
+            (new \PhpOffice\PhpSpreadsheet\Writer\Xlsx($classeur))->save('php://output');
+        }, $nomFichier, [
+            'Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        ]);
+    }
+
+    /**
+     * Exporte l'avancement du recensement et de la géolocalisation par territoire.
+     */
+    public function avancementXlsx(Request $request)
+    {
+        set_time_limit(180);
+
+        $filtres = $request->only([
+            'province_id',
+            'commune_id',
+            'zone_id',
+            'colline_id',
+            'enqueteur_id',
+            'date_debut',
+            'date_fin',
+            'menage',
+        ]);
+
+        $dateDebut = $filtres['date_debut'] ?? null;
+        $dateFin = $filtres['date_fin'] ?? null;
+        $conditionGeolocalisation = '((latitude IS NOT NULL AND longitude IS NOT NULL) OR polygone IS NOT NULL)';
+        $liaisonsDates = [];
+        if ($dateDebut) {
+            $conditionGeolocalisation .= ' AND DATE(created_at) >= ?';
+            $liaisonsDates[] = $dateDebut;
+        }
+        if ($dateFin) {
+            $conditionGeolocalisation .= ' AND DATE(created_at) <= ?';
+            $liaisonsDates[] = $dateFin;
+        }
+
+        $parcelleStats = DB::table('parcelles')
+            ->select('menage_id')
+            ->selectRaw(
+                "SUM(CASE WHEN {$conditionGeolocalisation} THEN 1 ELSE 0 END) AS parcelles_geolocalisees",
+                $liaisonsDates,
+            )
+            ->groupBy('menage_id');
+
+        $visibleMenages = Menage::query()->select('menages.id');
+        $menages = DB::table('menages')
+            ->whereIn('menages.id', $visibleMenages)
+            ->leftJoin('collines', 'collines.id', '=', 'menages.colline_id')
+            ->leftJoin('zones', 'zones.id', '=', 'collines.zone_id')
+            ->leftJoin('communes', 'communes.id', '=', 'zones.commune_id')
+            ->leftJoin('provinces', 'provinces.id', '=', 'communes.province_id')
+            ->leftJoinSub($parcelleStats, 'parcelle_stats', fn ($join) => $join->on('parcelle_stats.menage_id', '=', 'menages.id'))
+            ->select([
+                'menages.id',
+                'menages.colline_id',
+                'menages.source',
+                'collines.nom as colline_nom',
+                'zones.nom as zone_nom',
+                'communes.nom as commune_nom',
+                'provinces.nom as province_nom',
+            ])
+            ->selectRaw('COALESCE(parcelle_stats.parcelles_geolocalisees, 0) AS parcelles_geolocalisees')
+            ->when($filtres['colline_id'] ?? null, fn ($query, $value) => $query->where('menages.colline_id', $value))
+            ->when($filtres['zone_id'] ?? null, fn ($query, $value) => $query->where('zones.id', $value))
+            ->when($filtres['commune_id'] ?? null, fn ($query, $value) => $query->where('communes.id', $value))
+            ->when($filtres['province_id'] ?? null, fn ($query, $value) => $query->where('provinces.id', $value))
+            ->when($filtres['enqueteur_id'] ?? null, function ($query, $value) {
+                $query->where(function ($query) use ($value): void {
+                    $query->where('menages.enqueteur_id', $value)
+                        ->orWhereExists(function ($parcelle) use ($value): void {
+                            $parcelle->selectRaw('1')
+                                ->from('parcelles')
+                                ->whereColumn('parcelles.menage_id', 'menages.id')
+                                ->where('parcelles.enqueteur_id', $value);
+                        });
+                });
+            })
+            ->when($filtres['menage'] ?? null, function ($query, $value): void {
+                $terme = '%' . mb_strtolower($value) . '%';
+                $query->where(function ($query) use ($terme): void {
+                    $query->whereRaw('LOWER(menages.code_menage) LIKE ?', [$terme])
+                        ->orWhereRaw('LOWER(menages.nom_chef_menage) LIKE ?', [$terme])
+                        ->orWhereRaw('LOWER(menages.prenom_chef_menage) LIKE ?', [$terme]);
+                });
+            })
+            ->when($dateDebut || $dateFin, function ($query) use ($dateDebut, $dateFin): void {
+                $query->whereExists(function ($parcelle) use ($dateDebut, $dateFin): void {
+                    $parcelle->selectRaw('1')
+                        ->from('parcelles')
+                        ->whereColumn('parcelles.menage_id', 'menages.id')
+                        ->where(function ($geometrie): void {
+                            $geometrie->where(function ($point): void {
+                                $point->whereNotNull('parcelles.latitude')
+                                    ->whereNotNull('parcelles.longitude');
+                            })->orWhereNotNull('parcelles.polygone');
+                        });
+                    if ($dateDebut) {
+                        $parcelle->whereDate('parcelles.created_at', '>=', $dateDebut);
+                    }
+                    if ($dateFin) {
+                        $parcelle->whereDate('parcelles.created_at', '<=', $dateFin);
+                    }
+                });
+            });
+
+        $agregats = ['collines' => []];
+
+        $menages->chunkById(10000, function ($groupe) use (&$agregats): void {
+            foreach ($groupe as $menage) {
+                $collineId = $menage->colline_id;
+                if ($collineId === null) {
+                    continue;
+                }
+
+                if (! isset($agregats['collines'][$collineId])) {
+                    $agregats['collines'][$collineId] = [
+                        'id' => $collineId,
+                        'nom' => $menage->colline_nom ?? 'Non renseignée',
+                        'zone' => $menage->zone_nom ?? 'Non renseignée',
+                        'commune' => $menage->commune_nom ?? 'Non renseignée',
+                        'province' => $menage->province_nom ?? 'Non renseignée',
+                        'pre_enregistres' => 0,
+                        'nouveaux_terrain' => 0,
+                        'parcelles_geolocalisees' => 0,
+                    ];
+                }
+
+                if ($menage->source === 'pre_enregistre') {
+                    $agregats['collines'][$collineId]['pre_enregistres']++;
+                } elseif ($menage->source === 'terrain') {
+                    $agregats['collines'][$collineId]['nouveaux_terrain']++;
+                }
+                $agregats['collines'][$collineId]['parcelles_geolocalisees'] += (int) $menage->parcelles_geolocalisees;
+            }
+        }, 'menages.id', 'id');
+
+        $finaliser = function (array $lignes): array {
+            usort($lignes, fn ($a, $b) => strcasecmp(
+                implode('|', [$a['province'] ?? '', $a['commune'] ?? '', $a['zone'] ?? '', $a['nom'] ?? '']),
+                implode('|', [$b['province'] ?? '', $b['commune'] ?? '', $b['zone'] ?? '', $b['nom'] ?? ''])
+            ));
+
+            return array_values($lignes);
+        };
+
+        $collinesVisibles = $this->listesGeographiques($request->user())['collines']
+            ->pluck('id')
+            ->all();
+        $collinesRapport = DB::table('collines')
+            ->join('zones', 'zones.id', '=', 'collines.zone_id')
+            ->join('communes', 'communes.id', '=', 'zones.commune_id')
+            ->join('provinces', 'provinces.id', '=', 'communes.province_id')
+            ->whereIn('collines.id', $collinesVisibles ?: [-1])
+            ->when($filtres['colline_id'] ?? null, fn ($query, $id) => $query->where('collines.id', $id))
+            ->when($filtres['zone_id'] ?? null, fn ($query, $id) => $query->where('zones.id', $id))
+            ->when($filtres['commune_id'] ?? null, fn ($query, $id) => $query->where('communes.id', $id))
+            ->when($filtres['province_id'] ?? null, fn ($query, $id) => $query->where('provinces.id', $id))
+            ->when($filtres['enqueteur_id'] ?? null, function ($query, $id): void {
+                $query->whereExists(function ($affectation) use ($id): void {
+                    $affectation->selectRaw('1')
+                        ->from('colline_user')
+                        ->whereColumn('colline_user.colline_id', 'collines.id')
+                        ->where('colline_user.user_id', $id);
+                });
+            })
+            ->when($filtres['menage'] ?? null, function ($query, $value) use ($visibleMenages): void {
+                $terme = '%' . mb_strtolower($value) . '%';
+                $query->whereExists(function ($menages) use ($visibleMenages, $terme): void {
+                    $menages->selectRaw('1')
+                        ->from('menages')
+                        ->whereColumn('menages.colline_id', 'collines.id')
+                        ->whereIn('menages.id', $visibleMenages)
+                        ->where(function ($recherche) use ($terme): void {
+                            $recherche->whereRaw('LOWER(menages.code_menage) LIKE ?', [$terme])
+                                ->orWhereRaw('LOWER(menages.nom_chef_menage) LIKE ?', [$terme])
+                                ->orWhereRaw('LOWER(menages.prenom_chef_menage) LIKE ?', [$terme]);
+                        });
+                });
+            })
+            ->orderBy('provinces.nom')
+            ->orderBy('communes.nom')
+            ->orderBy('zones.nom')
+            ->orderBy('collines.nom')
+            ->get([
+                'collines.id',
+                'collines.nom',
+                'zones.nom as zone',
+                'communes.nom as commune',
+                'provinces.nom as province',
+            ]);
+
+        $agregatsParColline = collect($agregats['collines'])->keyBy('id');
+        $collinesRapport = $collinesRapport->map(function ($colline) use ($agregatsParColline): array {
+            $stats = $agregatsParColline->get($colline->id, []);
+
+            return array_merge([
+                'id' => $colline->id,
+                'nom' => $colline->nom,
+                'zone' => $colline->zone,
+                'commune' => $colline->commune,
+                'province' => $colline->province,
+                'pre_enregistres' => 0,
+                'nouveaux_terrain' => 0,
+                'parcelles_geolocalisees' => 0,
+            ], $stats);
+        });
+        $syntheses = ['collines' => $finaliser($collinesRapport->all())];
+        $collineIds = $collinesRapport->pluck('id')->all();
+        $superviseursParColline = $this->superviseursParColline($collineIds);
+        $affectationsDirectesParColline = DB::table('colline_user')
+            ->join('users as enqueteurs', 'enqueteurs.id', '=', 'colline_user.user_id')
+            ->leftJoin('users as superviseurs', function ($join): void {
+                $join->on('superviseurs.id', '=', 'enqueteurs.superviseur_id')
+                    ->whereIn('superviseurs.role', [
+                        'superviseur_national',
+                        'superviseur_provincial',
+                        'superviseur_communal',
+                    ]);
+            })
+            ->where('enqueteurs.role', 'enqueteur')
+            ->whereIn('colline_user.colline_id', $collineIds ?: [-1])
+            ->when($filtres['enqueteur_id'] ?? null, fn ($query, $id) => $query->where('enqueteurs.id', $id))
+            ->orderBy('enqueteurs.name')
+            ->get([
+                'colline_user.colline_id',
+                'enqueteurs.name as enqueteur',
+                'superviseurs.name as superviseur',
+            ])
+            ->groupBy('colline_id')
+            ->map(fn ($groupe) => [
+                'superviseurs' => $groupe->pluck('superviseur')->filter()->unique()->values()->all(),
+                'enqueteurs' => $groupe->pluck('enqueteur')->filter()->unique()->values()->all(),
+                'sans_superviseur' => $groupe->contains(fn ($affectation) => $affectation->superviseur === null),
+            ]);
+
+        $affectationsParColline = [];
+        foreach ($collineIds as $collineId) {
+            $affectation = $affectationsDirectesParColline->get($collineId, [
+                'superviseurs' => [],
+                'enqueteurs' => [],
+                'sans_superviseur' => true,
+            ]);
+            if ($affectation['superviseurs'] === [] || $affectation['sans_superviseur']) {
+                $superviseurTerritorial = $superviseursParColline[$collineId]['name'] ?? 'Non affecté';
+                if ($superviseurTerritorial !== 'Non affecté') {
+                    $affectation['superviseurs'][] = $superviseurTerritorial;
+                }
+            }
+            unset($affectation['sans_superviseur']);
+            $affectation['superviseurs'] = array_values(array_unique($affectation['superviseurs'] ?: ['Non affecté']));
+            $affectationsParColline[$collineId] = $affectation;
+        }
+
+        $classeur = new \PhpOffice\PhpSpreadsheet\Spreadsheet;
+        $feuille = $classeur->getActiveSheet();
+        $feuille->setTitle('Avancement territorial');
+        $feuille->mergeCells('A1:I1');
+        $feuille->setCellValue('A1', 'RAPPORT D’AVANCEMENT DU RECENSEMENT ET DE LA GÉOLOCALISATION');
+        $feuille->mergeCells('A2:I2');
+        $feuille->setCellValue('A2', 'Détail des caféiculteurs et des parcelles géolocalisées par colline');
+        $feuille->mergeCells('A3:I3');
+        $periode = match (true) {
+            $dateDebut && $dateFin => 'du ' . date('d/m/Y', strtotime($dateDebut)) . ' au ' . date('d/m/Y', strtotime($dateFin)),
+            $dateDebut => 'à partir du ' . date('d/m/Y', strtotime($dateDebut)),
+            $dateFin => "jusqu’au " . date('d/m/Y', strtotime($dateFin)),
+            default => 'toutes dates',
+        };
+        $feuille->setCellValue('A3', 'Généré le ' . now()->format('d/m/Y à H:i') . ' | Période : ' . $periode);
+        $feuille->fromArray([
+            'Province',
+            'Commune',
+            'Zone',
+            'Colline',
+            'Enquêteurs affectés à la colline',
+            'Superviseur(s) affecté(s) à la colline',
+            'Caféiculteurs pré-enregistrés',
+            'Nouveaux caféiculteurs sur le terrain',
+            'Parcelles géolocalisées (tous les caféiculteurs)',
+        ], null, 'A5');
+
+        $ligne = 6;
+        foreach ($syntheses['collines'] as $item) {
+            $affectation = $affectationsParColline[$item['id']] ?? [
+                'superviseurs' => ['Non affecté'],
+                'enqueteurs' => [],
+            ];
+            $feuille->fromArray([
+                $item['province'] ?? '',
+                $item['commune'] ?? '',
+                $item['zone'] ?? '',
+                $item['nom'],
+                implode(', ', $affectation['enqueteurs'] ?: ['Non affecté']),
+                implode(', ', $affectation['superviseurs'] ?: ['Non affecté']),
+                $item['pre_enregistres'],
+                $item['nouveaux_terrain'],
+                $item['parcelles_geolocalisees'],
+            ], null, "A{$ligne}");
+            $ligne++;
+        }
+
+        $collines = $syntheses['collines'];
+        $total = [
+            'cafeiculteurs_pre_enregistres' => array_sum(array_column($collines, 'pre_enregistres')),
+            'nouveaux_cafeiculteurs' => array_sum(array_column($collines, 'nouveaux_terrain')),
+            'parcelles_geolocalisees' => array_sum(array_column($collines, 'parcelles_geolocalisees')),
+        ];
+        $feuille->fromArray([
+            'TOTAL GÉNÉRAL',
+            '',
+            '',
+            '',
+            '',
+            '',
+            $total['cafeiculteurs_pre_enregistres'],
+            $total['nouveaux_cafeiculteurs'],
+            $total['parcelles_geolocalisees'],
+        ], null, "A{$ligne}");
+        $ligneNote = $ligne + 2;
+        $feuille->mergeCells("A{$ligneNote}:I{$ligneNote}");
+        $feuille->setCellValue(
+            "A{$ligneNote}",
+            'Méthodologie : les caféiculteurs sont comptés une seule fois par colline selon leur source (pré-enregistrement ou terrain). Les parcelles géolocalisées comprennent toutes les parcelles de ces caféiculteurs disposant de coordonnées GPS ou d’un polygone.',
+        );
+        $feuille->getStyle("A{$ligneNote}:I{$ligneNote}")->getAlignment()->setWrapText(true);
+
+        $feuille->getStyle('A1:I1')->applyFromArray([
+            'font' => ['bold' => true, 'size' => 16, 'color' => ['rgb' => 'FFFFFF']],
+            'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => '14532D']],
+            'alignment' => ['vertical' => \PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER],
+        ]);
+        $feuille->getStyle('A2:I2')->applyFromArray([
+            'font' => ['size' => 12, 'color' => ['rgb' => '374151']],
+            'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => 'E8F5E9']],
+        ]);
+        $feuille->getStyle('A3:I3')->getFont()->setItalic(true)->getColor()->setRGB('6B7280');
+        $feuille->getStyle('A5:I5')->applyFromArray([
+            'font' => ['bold' => true, 'color' => ['rgb' => 'FFFFFF']],
+            'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => '1EB53A']],
+            'alignment' => [
+                'horizontal' => \PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_CENTER,
+                'vertical' => \PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER,
+                'wrapText' => true,
+            ],
+        ]);
+        $feuille->getStyle("A6:I{$ligne}")->applyFromArray([
+            'alignment' => ['vertical' => \PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER],
+            'borders' => [
+                'bottom' => [
+                    'borderStyle' => \PhpOffice\PhpSpreadsheet\Style\Border::BORDER_HAIR,
+                    'color' => ['rgb' => 'D1D5DB'],
+                ],
+            ],
+        ]);
+        $feuille->getStyle("E6:F{$ligne}")->getAlignment()->setWrapText(true);
+        $feuille->getStyle("G6:I{$ligne}")->getNumberFormat()->setFormatCode('#,##0');
+        $feuille->getStyle("A{$ligne}:I{$ligne}")->applyFromArray([
+            'font' => ['bold' => true],
+            'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => 'E8F5E9']],
+            'borders' => [
+                'top' => [
+                    'borderStyle' => \PhpOffice\PhpSpreadsheet\Style\Border::BORDER_MEDIUM,
+                    'color' => ['rgb' => '1EB53A'],
+                ],
+            ],
+        ]);
+        $feuille->getStyle("A{$ligneNote}:I{$ligneNote}")->applyFromArray([
+            'font' => ['italic' => true, 'size' => 10, 'color' => ['rgb' => '4B5563']],
+            'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => 'F3F4F6']],
+        ]);
+        $feuille->getStyle("A{$ligneNote}:I{$ligneNote}")->getAlignment()->setVertical(
+            \PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER
+        );
+        $feuille->getRowDimension(1)->setRowHeight(30);
+        $feuille->getRowDimension(2)->setRowHeight(22);
+        $feuille->getRowDimension(5)->setRowHeight(42);
+        $feuille->getRowDimension($ligneNote)->setRowHeight(32);
+        $feuille->setAutoFilter('A5:I' . max(5, $ligne - 1));
+        $feuille->freezePane('A6');
+        $feuille->setShowGridLines(false);
+        foreach (['A' => 20, 'B' => 20, 'C' => 22, 'D' => 24, 'E' => 36, 'F' => 36] as $colonne => $largeur) {
+            $feuille->getColumnDimension($colonne)->setWidth($largeur);
+        }
+        foreach (range('G', 'I') as $colonne) {
+            $feuille->getColumnDimension($colonne)->setWidth(24);
+        }
+        $feuille->getPageSetup()
+            ->setOrientation(\PhpOffice\PhpSpreadsheet\Worksheet\PageSetup::ORIENTATION_LANDSCAPE)
+            ->setFitToPage(true)
+            ->setFitToWidth(1)
+            ->setFitToHeight(0);
+        $feuille->getPageSetup()->setRowsToRepeatAtTopByStartAndEnd(1, 5);
+        $feuille->getPageSetup()->setPrintArea("A1:I{$ligneNote}");
+        $feuille->getPageMargins()->setTop(0.5)->setRight(0.3)->setLeft(0.3)->setBottom(0.5);
+
+        $nomFichier = 'rapport_avancement_territorial_' . now()->format('Y-m-d_His') . '.xlsx';
 
         return response()->streamDownload(function () use ($classeur) {
             (new \PhpOffice\PhpSpreadsheet\Writer\Xlsx($classeur))->save('php://output');

@@ -61,6 +61,7 @@ Route::middleware(['auth', 'verified', 'exclude.enqueteur'])
         Route::get('/', [RapportController::class, 'index'])->name('index');
         Route::get('/export/pdf', [RapportController::class, 'pdf'])->name('pdf');
         Route::get('/export/xlsx', [RapportController::class, 'xlsx'])->name('xlsx');
+        Route::get('/export/avancement.xlsx', [RapportController::class, 'avancementXlsx'])->name('avancement-xlsx');
         Route::get('/export/csv', [RapportController::class, 'csv'])->name('csv');
         Route::get('/export/kml', [RapportController::class, 'kml'])->name('kml');
         Route::get('/export/geojson', [RapportController::class, 'geojson'])->name('geojson');

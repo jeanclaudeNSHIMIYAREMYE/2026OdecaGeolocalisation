@@ -76,15 +76,47 @@ class DashboardController extends Controller
         $inclurePolygone = ! empty($filtres['colline_id']) || ! empty($filtres['zone_id']);
 
         // ---------------------------------------------------------
-        // POINTS DE LA CARTE (chargés par paquets de 500)
+        // KPI géographiques et surfaces calculés sans hydrater toutes les parcelles
+        // ---------------------------------------------------------
+        $nombrePointsGeographiques = (clone $parcelles)
+            ->where(function ($q) {
+                $q->where(function ($point) {
+                    $point->whereNotNull('latitude')
+                        ->whereNotNull('longitude');
+                })->orWhereNotNull('polygone');
+            })
+            ->count();
+
+        $superficieTotale = 0.0;
+        (clone $parcelles)
+            ->whereNotNull('polygone')
+            ->select(['id', 'latitude', 'longitude', 'polygone'])
+            ->get()
+            ->each(function (Parcelle $parcelle) use (&$superficieTotale, &$nombrePointsGeographiques) {
+                $polygone = $parcelle->polygone;
+                $estPolygone = is_array($polygone) && count($polygone) >= 3;
+
+                if ($estPolygone) {
+                    $superficieTotale += $this->superficieHectares($polygone) ?? 0;
+                } elseif ($parcelle->latitude === null || $parcelle->longitude === null) {
+                    $nombrePointsGeographiques--;
+                }
+            });
+
+        // ---------------------------------------------------------
+        // POINTS DE LA CARTE (volume plafonné)
         // ---------------------------------------------------------
         $pointsCarte = [];
         $collinesVues = [];
-        $superficieTotale = 0.0;
-        $nombrePointsGeographiques = 0;
         $limitePointsCarte = 2000;
 
         (clone $parcelles)
+            ->where(function ($q) {
+                $q->where(function ($point) {
+                    $point->whereNotNull('latitude')
+                        ->whereNotNull('longitude');
+                })->orWhereNotNull('polygone');
+            })
             ->with([
                 'menage:id,enqueteur_id,colline_id,code_menage,nom_chef_menage,statut',
                 'menage.enqueteur:id,name',
@@ -100,13 +132,12 @@ class DashboardController extends Controller
                 'etat_verger',
                 'type',
             ])
-            ->lazyById(500)
+            ->orderBy('parcelles.id')
+            ->limit($limitePointsCarte)
+            ->get()
             ->each(function (Parcelle $parcelle) use (
                 &$pointsCarte,
                 &$collinesVues,
-                &$superficieTotale,
-                &$nombrePointsGeographiques,
-                $limitePointsCarte,
                 $inclurePolygone
             ) {
                 $polygone = $parcelle->polygone;
@@ -140,16 +171,7 @@ class DashboardController extends Controller
                     return; // parcelle sans position exploitable
                 }
 
-                $nombrePointsGeographiques++;
                 $superficieHa = $this->superficieHectares($polygone);
-                $superficieTotale += $superficieHa ?? 0;
-
-                // Les KPI restent complets, mais la carte ne reçoit qu'un
-                // volume raisonnable pour préserver la mémoire du serveur
-                // et la fluidité du navigateur.
-                if (count($pointsCarte) >= $limitePointsCarte) {
-                    return;
-                }
 
                 $collineId = $parcelle->menage?->colline_id;
                 if ($collineId) {
