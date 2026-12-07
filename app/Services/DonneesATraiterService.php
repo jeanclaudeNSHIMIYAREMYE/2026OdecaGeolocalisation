@@ -109,90 +109,207 @@ class DonneesATraiterService
         });
     }
 
-    public function reouvrir(
-        DonneeATraiter $donnee,
-        int $ancienEnqueteurId,
-        int $nouvelEnqueteurId,
-    ): int {
-        return DB::transaction(function () use ($donnee, $ancienEnqueteurId, $nouvelEnqueteurId): int {
-            $ligne = DonneeATraiter::query()
-                ->whereKey($donnee->id)
-                ->lockForUpdate()
-                ->firstOrFail();
+    public function confirmerAttributionSource(
+        string $type,
+        int $sourceId,
+        int $menageId,
+        int $enqueteurId,
+        int $valideParId,
+    ): void {
+        $tableSource = self::TABLES_SOURCES[$type] ?? null;
+        if ($tableSource === null) {
+            throw ValidationException::withMessages([
+                'donnee' => ['Le type de cette donnée est invalide.'],
+            ]);
+        }
 
-            if (
-                ! in_array($ligne->statut, ['a_traiter', 'traite'], true)
-                || (int) $ligne->enqueteur_id !== $ancienEnqueteurId
-            ) {
-                throw ValidationException::withMessages([
-                    'donnee' => ['Cette donnée a changé depuis son affichage. Rechargez la page avant de réessayer.'],
-                ]);
-            }
-
-            $tableSource = self::TABLES_SOURCES[$ligne->type] ?? null;
-            if ($tableSource === null) {
-                throw ValidationException::withMessages([
-                    'donnee' => ['Le type de cette donnée est invalide.'],
-                ]);
-            }
-
-            $lignesSource = DB::table('donnees_a_traiter')
-                ->where('type', $ligne->type)
-                ->where('source_id', $ligne->source_id)
+        DB::transaction(function () use (
+            $type,
+            $sourceId,
+            $menageId,
+            $enqueteurId,
+            $valideParId,
+            $tableSource,
+        ): void {
+            $lignesEnFile = DB::table('donnees_a_traiter')
+                ->where('type', $type)
+                ->where('source_id', $sourceId)
                 ->orderBy('id')
                 ->lockForUpdate()
-                ->get();
+                ->get(['id']);
 
-            if ($lignesSource->contains(
-                fn (object $ligneSource): bool => (int) $ligneSource->enqueteur_id !== (int) $ligne->enqueteur_id
-            )) {
+            $source = DB::table($tableSource)
+                ->where('id', $sourceId)
+                ->where('menage_id', $menageId)
+                ->lockForUpdate()
+                ->first();
+
+            if ($source === null) {
                 throw ValidationException::withMessages([
-                    'donnee' => ['Les lignes de file de cette source ont des enquêteurs différents. Corrigez-les séparément.'],
+                    'donnee' => ['Cette donnée n’appartient pas à ce ménage ou n’existe plus.'],
                 ]);
             }
 
-            $source = DB::table($tableSource)
-                ->where('id', $ligne->source_id)
-                ->lockForUpdate()
-                ->first(['id', 'enqueteur_id']);
-
-            if (
-                $source === null
-                || ($source->enqueteur_id !== null
-                    && (int) $source->enqueteur_id !== (int) $ligne->enqueteur_id)
-            ) {
+            if ($source->enqueteur_id !== null) {
                 throw ValidationException::withMessages([
-                    'donnee' => ['La source est attribuée à un autre enquêteur. Aucune modification effectuée.'],
+                    'donnee' => ['Cette donnée a déjà été attribuée. Rechargez la page avant de réessayer.'],
                 ]);
             }
 
             $maintenant = now();
-            if ($source->enqueteur_id !== null) {
-                $miseAJour = DB::table($tableSource)
-                    ->where('id', $ligne->source_id)
-                    ->where('enqueteur_id', $ligne->enqueteur_id)
-                    ->update([
-                        'enqueteur_id' => null,
-                        'updated_at' => $maintenant,
-                    ]);
-
-                if ($miseAJour !== 1) {
-                    throw ValidationException::withMessages([
-                        'donnee' => ['L’attribution de la source a changé. Aucune modification effectuée.'],
-                    ]);
-                }
-            }
-
-            DB::table('donnees_a_traiter')
-                ->where('type', $ligne->type)
-                ->where('source_id', $ligne->source_id)
+            $miseAJour = DB::table($tableSource)
+                ->where('id', $sourceId)
+                ->where('menage_id', $menageId)
+                ->whereNull('enqueteur_id')
                 ->update([
-                    'enqueteur_id' => $nouvelEnqueteurId,
-                    'statut' => 'a_traiter',
+                    'enqueteur_id' => $enqueteurId,
                     'updated_at' => $maintenant,
                 ]);
 
-            return $lignesSource->count();
+            if ($miseAJour !== 1) {
+                throw ValidationException::withMessages([
+                    'donnee' => ['L’attribution de cette donnée a changé. Rechargez la page avant de réessayer.'],
+                ]);
+            }
+
+            if ($lignesEnFile->isNotEmpty()) {
+                DB::table('donnees_a_traiter')
+                    ->whereIn('id', $lignesEnFile->pluck('id'))
+                    ->update([
+                        'menage_id' => $menageId,
+                        'enqueteur_id' => $enqueteurId,
+                        'statut' => 'traite',
+                        'traite_at' => $maintenant,
+                        'traite_par_id' => $valideParId,
+                        'updated_at' => $maintenant,
+                    ]);
+
+                return;
+            }
+
+            DB::table('donnees_a_traiter')->insert([
+                'type' => $type,
+                'source_id' => $sourceId,
+                'menage_id' => $menageId,
+                'enqueteur_id' => $enqueteurId,
+                'payload' => json_encode(
+                    (array) $source,
+                    JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR,
+                ),
+                'statut' => 'traite',
+                'traite_at' => $maintenant,
+                'traite_par_id' => $valideParId,
+                'created_at' => $maintenant,
+                'updated_at' => $maintenant,
+            ]);
         });
     }
+
+    public function confirmerAttributionReponsesMenage(
+        int $menageId,
+        int $enqueteurId,
+        int $valideParId,
+    ): int {
+        return DB::transaction(function () use ($menageId, $enqueteurId, $valideParId): int {
+            $reponses = DB::table('reponses_questionnaire')
+                ->where('menage_id', $menageId)
+                ->whereNull('enqueteur_id')
+                ->orderBy('id')
+                ->get();
+            $reponseIds = $reponses->pluck('id')->map(fn ($id): int => (int) $id)->all();
+
+            if ($reponseIds === []) {
+                throw ValidationException::withMessages([
+                    'reponses' => ['Aucune réponse sans enquêteur à confirmer pour ce ménage.'],
+                ]);
+            }
+
+            $lignesEnFile = DB::table('donnees_a_traiter')
+                ->where('type', 'reponse')
+                ->whereIn('source_id', $reponseIds)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get(['id', 'source_id']);
+
+            $reponsesVerrouillees = DB::table('reponses_questionnaire')
+                ->where('menage_id', $menageId)
+                ->whereIn('id', $reponseIds)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+
+            if (
+                $reponsesVerrouillees->count() !== count($reponseIds)
+                || $reponsesVerrouillees->contains(
+                    fn (object $reponse): bool => $reponse->enqueteur_id !== null
+                )
+            ) {
+                throw ValidationException::withMessages([
+                    'reponses' => ['Une ou plusieurs réponses ont changé. Rechargez la page avant de réessayer.'],
+                ]);
+            }
+
+            $maintenant = now();
+            $miseAJour = DB::table('reponses_questionnaire')
+                ->where('menage_id', $menageId)
+                ->whereIn('id', $reponseIds)
+                ->whereNull('enqueteur_id')
+                ->update([
+                    'enqueteur_id' => $enqueteurId,
+                    'updated_at' => $maintenant,
+                ]);
+
+            if ($miseAJour !== count($reponseIds)) {
+                throw ValidationException::withMessages([
+                    'reponses' => ['Une ou plusieurs réponses ont changé. Aucune attribution effectuée.'],
+                ]);
+            }
+
+            $sourceIdsEnFile = $lignesEnFile
+                ->pluck('source_id')
+                ->map(fn ($id): int => (int) $id)
+                ->unique()
+                ->all();
+
+            if ($lignesEnFile->isNotEmpty()) {
+                DB::table('donnees_a_traiter')
+                    ->whereIn('id', $lignesEnFile->pluck('id'))
+                    ->update([
+                        'menage_id' => $menageId,
+                        'enqueteur_id' => $enqueteurId,
+                        'statut' => 'traite',
+                        'traite_at' => $maintenant,
+                        'traite_par_id' => $valideParId,
+                        'updated_at' => $maintenant,
+                    ]);
+            }
+
+            $reponsesSansLigneEnFile = array_values(array_diff($reponseIds, $sourceIdsEnFile));
+            if ($reponsesSansLigneEnFile !== []) {
+                $reponsesParId = $reponsesVerrouillees->keyBy('id');
+                $nouvellesLignes = collect($reponsesSansLigneEnFile)
+                    ->map(fn (int $id): array => [
+                        'type' => 'reponse',
+                        'source_id' => $id,
+                        'menage_id' => $menageId,
+                        'enqueteur_id' => $enqueteurId,
+                        'payload' => json_encode(
+                            (array) $reponsesParId->get($id),
+                            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR,
+                        ),
+                        'statut' => 'traite',
+                        'traite_at' => $maintenant,
+                        'traite_par_id' => $valideParId,
+                        'created_at' => $maintenant,
+                        'updated_at' => $maintenant,
+                    ])
+                    ->all();
+
+                DB::table('donnees_a_traiter')->insert($nouvellesLignes);
+            }
+
+            return count($reponseIds);
+        });
+    }
+
 }

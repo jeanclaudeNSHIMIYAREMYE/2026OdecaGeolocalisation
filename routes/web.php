@@ -90,15 +90,18 @@ Route::middleware(['auth', 'verified', 'role:admin,superviseur_national,supervis
     ->name('suivi-enqueteurs.')
     ->group(function () {
         Route::get('/', [SuiviEnqueteursController::class, 'index'])->name('index');
-        Route::get('/{enqueteur}', [SuiviEnqueteursController::class, 'show'])
-            ->whereNumber('enqueteur')
-            ->name('show');
-        Route::post('/{enqueteur}/donnees/{donnee}/confirmer', [SuiviEnqueteursController::class, 'confirmer'])
-            ->whereNumber(['enqueteur', 'donnee'])
-            ->name('donnees.confirmer');
-        Route::post('/{enqueteur}/donnees/{donnee}/reouvrir', [SuiviEnqueteursController::class, 'reouvrir'])
-            ->whereNumber(['enqueteur', 'donnee'])
-            ->name('donnees.reouvrir');
+        Route::get('/menages-sans-enqueteur', [SuiviEnqueteursController::class, 'index'])
+            ->name('menages.legacy');
+        Route::get('/menages/{menage}/donnees', [SuiviEnqueteursController::class, 'detailsMenage'])
+            ->whereNumber('menage')
+            ->name('menages.show');
+        Route::post('/menages/{menage}/reponses/confirmer', [SuiviEnqueteursController::class, 'confirmerToutesLesReponses'])
+            ->whereNumber('menage')
+            ->name('menages.reponses.confirmer');
+        Route::post('/menages/{menage}/donnees/{type}/{source}/confirmer', [SuiviEnqueteursController::class, 'confirmerAttribution'])
+            ->whereNumber(['menage', 'source'])
+            ->where('type', 'parcelle')
+            ->name('menages.confirmer');
     });
 
 Route::middleware(['auth', 'verified'])

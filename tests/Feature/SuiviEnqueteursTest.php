@@ -2,12 +2,13 @@
 
 namespace Tests\Feature;
 
-use App\Models\User;
 use App\Models\Colline;
 use App\Models\Commune;
 use App\Models\Menage;
 use App\Models\Parcelle;
 use App\Models\Province;
+use App\Models\ReponseQuestionnaire;
+use App\Models\User;
 use App\Models\Zone;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -18,88 +19,48 @@ class SuiviEnqueteursTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_supervisor_sees_only_assigned_investigators_and_queue_counts(): void
-    {
-        $superviseur = User::factory()->create([
-            'role' => 'superviseur_communal',
-            'actif' => true,
-        ]);
-        $autreSuperviseur = User::factory()->create([
-            'role' => 'superviseur_national',
-            'actif' => true,
-        ]);
-        $enqueteur = User::factory()->create([
-            'name' => 'A Enquêteur actif',
-            'role' => 'enqueteur',
-            'superviseur_id' => $superviseur->id,
-            'actif' => true,
-        ]);
-        $enqueteurSansDonnees = User::factory()->create([
-            'name' => 'B Enquêteur sans donnée',
-            'role' => 'enqueteur',
-            'superviseur_id' => $superviseur->id,
-            'actif' => true,
-        ]);
-        User::factory()->create([
-            'role' => 'enqueteur',
-            'superviseur_id' => $autreSuperviseur->id,
-            'actif' => true,
-        ]);
-
-        $this->creerDonnee('parcelle', 501, $enqueteur->id, 'a_traiter');
-        $this->creerDonnee('parcelle', 501, $enqueteur->id, 'a_traiter');
-        $this->creerDonnee('reponse', 601, $enqueteur->id, 'a_traiter');
-        $this->creerDonnee('reponse', 602, $enqueteur->id, 'traite');
-
-        $this->actingAs($superviseur)
-            ->get(route('suivi-enqueteurs.index', ['superviseur_id' => $autreSuperviseur->id]))
-            ->assertOk()
-            ->assertInertia(fn (Assert $page) => $page
-                ->component('SuiviEnqueteurs/Index')
-                ->where('enqueteurs.total', 2)
-                ->where('enqueteurs.data.0.id', $enqueteur->id)
-                ->where('enqueteurs.data.0.donnees.parcelle.a_traiter', 1)
-                ->where('enqueteurs.data.0.donnees.reponse.a_traiter', 1)
-                ->where('enqueteurs.data.0.donnees.reponse.traite', 1)
-                ->where('enqueteurs.data.1.id', $enqueteurSansDonnees->id)
-                ->where('enqueteurs.data.1.donnees.parcelle.a_traiter', 0)
-                ->where('totaux.enqueteurs', 2)
-                ->where('totaux.parcelles_a_traiter', 1)
-                ->where('totaux.parcelles_traitees', 0)
-                ->where('totaux.reponses_a_traiter', 1)
-                ->where('totaux.reponses_traitees', 1));
-    }
-
-    public function test_admin_can_filter_follow_up_by_supervisor(): void
-    {
-        $admin = User::factory()->create([
-            'role' => 'admin',
-            'actif' => true,
-        ]);
-        $superviseur = User::factory()->create([
-            'role' => 'superviseur_provincial',
-            'actif' => true,
-        ]);
-        $enqueteur = User::factory()->create([
-            'role' => 'enqueteur',
-            'superviseur_id' => $superviseur->id,
-            'actif' => true,
-        ]);
-
-        $this->actingAs($admin)
-            ->get(route('suivi-enqueteurs.index', ['superviseur_id' => $superviseur->id]))
-            ->assertOk()
-            ->assertInertia(fn (Assert $page) => $page
-                ->where('peutChoisirSuperviseur', true)
-                ->where('enqueteurs.total', 1)
-                ->where('enqueteurs.data.0.id', $enqueteur->id)
-                ->where('enqueteurs.data.0.superviseur.id', $superviseur->id));
-    }
-
-    public function test_assigned_supervisor_can_open_details_and_confirm_pending_data(): void
+    public function test_homepage_lists_unique_households_and_confirms_parcels_and_responses(): void
     {
         [$superviseur, $enqueteur, $menage, $parcelle] = $this->creerDossierTerrain();
-        $donneeId = $this->creerDonnee(
+        $collineSecondaire = Colline::create([
+            'zone_id' => $menage->colline->zone_id,
+            'nom' => fake()->unique()->city(),
+        ]);
+        $menage->collines()->attach($collineSecondaire->id);
+
+        $enqueteurSecondaire = User::factory()->create([
+            'role' => 'enqueteur',
+            'actif' => true,
+        ]);
+        $enqueteurSecondaire->collines()->attach($collineSecondaire->id);
+
+        $collineHorsMenage = Colline::create([
+            'zone_id' => $menage->colline->zone_id,
+            'nom' => fake()->unique()->city(),
+        ]);
+        $enqueteurHorsMenage = User::factory()->create([
+            'role' => 'enqueteur',
+            'actif' => true,
+        ]);
+        $enqueteurHorsMenage->collines()->attach($collineHorsMenage->id);
+
+        $reponse = $this->creerReponse($menage);
+        $deuxiemeReponse = $this->creerReponse($menage);
+        $parcelleFileId = $this->creerDonnee(
+            'parcelle',
+            $parcelle->id,
+            $enqueteur->id,
+            'a_traiter',
+            $menage->id,
+        );
+        $reponseFileId = $this->creerDonnee(
+            'reponse',
+            $reponse->id,
+            $enqueteur->id,
+            'a_traiter',
+            $menage->id,
+        );
+        $parcelleFileDupliqueeId = $this->creerDonnee(
             'parcelle',
             $parcelle->id,
             $enqueteur->id,
@@ -108,122 +69,107 @@ class SuiviEnqueteursTest extends TestCase
         );
 
         $this->actingAs($superviseur)
-            ->get(route('suivi-enqueteurs.show', $enqueteur))
+            ->get(route('suivi-enqueteurs.index'))
             ->assertOk()
             ->assertInertia(fn (Assert $page) => $page
-                ->component('SuiviEnqueteurs/Details')
-                ->where('donnees.total', 1)
-                ->where('donnees.data.0.id', $donneeId)
-                ->where('donnees.data.0.statut', 'a_traiter')
-                ->where('donnees.data.0.menage.id', $menage->id)
-                ->where('donnees.data.0.menage.peut_modifier', true));
+                ->component('SuiviEnqueteurs/Menages')
+                ->where('menages.total', 1)
+                ->where('menages.data.0.id', $menage->id)
+                ->where('menages.data.0.parcelles_sans_enqueteur', 1)
+                ->where('menages.data.0.reponses_sans_enqueteur', 2));
 
-        $this->post(route('suivi-enqueteurs.donnees.confirmer', [$enqueteur, $donneeId]))
-            ->assertRedirect(route('suivi-enqueteurs.show', $enqueteur));
+        $this->get(route('suivi-enqueteurs.menages.legacy'))
+            ->assertOk()
+            ->assertInertia(fn (Assert $page) => $page
+                ->component('SuiviEnqueteurs/Menages')
+                ->where('menages.total', 1));
+
+        $this->get(route('suivi-enqueteurs.menages.show', $menage))
+            ->assertOk()
+            ->assertInertia(fn (Assert $page) => $page
+                ->component('SuiviEnqueteurs/Menage')
+                ->where('menage.id', $menage->id)
+                ->where('menage.parcelles.0.id', $parcelle->id)
+                ->where('menage.reponses.0.id', $reponse->id)
+                ->where('menage.reponses.1.id', $deuxiemeReponse->id)
+                ->where('enqueteursCibles', fn ($enqueteurs) => collect($enqueteurs)
+                    ->pluck('id')
+                    ->contains($enqueteur->id)
+                    && collect($enqueteurs)->pluck('id')->contains($enqueteurSecondaire->id)
+                    && ! collect($enqueteurs)->pluck('id')->contains($enqueteurHorsMenage->id)));
+
+        $this->post(
+            route('suivi-enqueteurs.menages.confirmer', [$menage, 'parcelle', $parcelle->id]),
+            ['enqueteur_id' => $enqueteurHorsMenage->id],
+        )->assertSessionHasErrors('enqueteur_id');
+
+        $this->post(
+            route('suivi-enqueteurs.menages.confirmer', [$menage, 'parcelle', $parcelle->id]),
+            ['enqueteur_id' => $enqueteurSecondaire->id],
+        )->assertRedirect(route('suivi-enqueteurs.menages.show', $menage));
+
+        $this->post(
+            route('suivi-enqueteurs.menages.reponses.confirmer', $menage),
+            ['enqueteur_id' => $enqueteur->id],
+        )->assertRedirect(route('suivi-enqueteurs.menages.show', $menage));
 
         $this->assertDatabaseHas('parcelles', [
             'id' => $parcelle->id,
+            'enqueteur_id' => $enqueteurSecondaire->id,
+        ]);
+        $this->assertDatabaseHas('reponses_questionnaire', [
+            'id' => $reponse->id,
+            'enqueteur_id' => $enqueteur->id,
+        ]);
+        $this->assertDatabaseHas('reponses_questionnaire', [
+            'id' => $deuxiemeReponse->id,
             'enqueteur_id' => $enqueteur->id,
         ]);
         $this->assertDatabaseHas('donnees_a_traiter', [
-            'id' => $donneeId,
+            'id' => $parcelleFileId,
+            'type' => 'parcelle',
+            'source_id' => $parcelle->id,
+            'enqueteur_id' => $enqueteurSecondaire->id,
             'statut' => 'traite',
             'traite_par_id' => $superviseur->id,
         ]);
-    }
-
-    public function test_supervisor_can_reopen_a_confirmation_and_reassign_it_within_their_team(): void
-    {
-        [$superviseur, $enqueteur, $menage, $parcelle] = $this->creerDossierTerrain();
-        $nouvelEnqueteur = User::factory()->create([
-            'role' => 'enqueteur',
-            'superviseur_id' => $superviseur->id,
-            'actif' => true,
-        ]);
-        $nouvelEnqueteur->collines()->attach($menage->colline_id);
-        $parcelle->update(['enqueteur_id' => $enqueteur->id]);
-        $donneeId = $this->creerDonnee(
-            'parcelle',
-            $parcelle->id,
-            $enqueteur->id,
-            'traite',
-            $menage->id,
-            $superviseur->id,
-        );
-
-        $this->actingAs($superviseur)
-            ->post(route('suivi-enqueteurs.donnees.reouvrir', [$enqueteur, $donneeId]), [
-                'enqueteur_id' => $nouvelEnqueteur->id,
-            ])
-            ->assertRedirect(route('suivi-enqueteurs.show', $nouvelEnqueteur));
-
-        $this->assertDatabaseHas('parcelles', [
-            'id' => $parcelle->id,
-            'enqueteur_id' => null,
-        ]);
         $this->assertDatabaseHas('donnees_a_traiter', [
-            'id' => $donneeId,
-            'enqueteur_id' => $nouvelEnqueteur->id,
-            'statut' => 'a_traiter',
+            'id' => $parcelleFileDupliqueeId,
+            'type' => 'parcelle',
+            'source_id' => $parcelle->id,
+            'enqueteur_id' => $enqueteurSecondaire->id,
+            'statut' => 'traite',
             'traite_par_id' => $superviseur->id,
         ]);
-        $this->assertNotNull(
-            DB::table('donnees_a_traiter')->where('id', $donneeId)->value('traite_at')
-        );
-    }
-
-    public function test_supervisor_can_correct_the_recipient_of_a_pending_record(): void
-    {
-        [$superviseur, $enqueteur, $menage, $parcelle] = $this->creerDossierTerrain();
-        $nouvelEnqueteur = User::factory()->create([
-            'role' => 'enqueteur',
-            'superviseur_id' => $superviseur->id,
-            'actif' => true,
-        ]);
-        $nouvelEnqueteur->collines()->attach($menage->colline_id);
-        $donneeId = $this->creerDonnee(
-            'parcelle',
-            $parcelle->id,
-            $enqueteur->id,
-            'a_traiter',
-            $menage->id,
-        );
-
-        $this->actingAs($superviseur)
-            ->post(route('suivi-enqueteurs.donnees.reouvrir', [$enqueteur, $donneeId]), [
-                'enqueteur_id' => $nouvelEnqueteur->id,
-            ])
-            ->assertRedirect(route('suivi-enqueteurs.show', $nouvelEnqueteur));
-
-        $this->assertDatabaseHas('parcelles', [
-            'id' => $parcelle->id,
-            'enqueteur_id' => null,
+        $this->assertDatabaseHas('donnees_a_traiter', [
+            'id' => $reponseFileId,
+            'type' => 'reponse',
+            'source_id' => $reponse->id,
+            'enqueteur_id' => $enqueteur->id,
+            'statut' => 'traite',
+            'traite_par_id' => $superviseur->id,
         ]);
         $this->assertDatabaseHas('donnees_a_traiter', [
-            'id' => $donneeId,
-            'enqueteur_id' => $nouvelEnqueteur->id,
-            'statut' => 'a_traiter',
+            'type' => 'reponse',
+            'source_id' => $deuxiemeReponse->id,
+            'enqueteur_id' => $enqueteur->id,
+            'statut' => 'traite',
+            'traite_par_id' => $superviseur->id,
         ]);
+        $this->assertDatabaseCount('donnees_a_traiter', 4);
+
+        $this->get(route('suivi-enqueteurs.index'))
+            ->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('menages.total', 0));
     }
 
-    public function test_supervisor_cannot_open_an_investigator_assigned_to_another_supervisor(): void
+    public function test_only_administrators_and_supervisors_can_open_household_follow_up(): void
     {
-        $superviseur = User::factory()->create([
-            'role' => 'superviseur_national',
-            'actif' => true,
-        ]);
-        $autreSuperviseur = User::factory()->create([
-            'role' => 'superviseur_communal',
-            'actif' => true,
-        ]);
-        $enqueteur = User::factory()->create([
-            'role' => 'enqueteur',
-            'superviseur_id' => $autreSuperviseur->id,
-        ]);
+        $enqueteur = User::factory()->create(['role' => 'enqueteur']);
 
-        $this->actingAs($superviseur)
-            ->get(route('suivi-enqueteurs.show', $enqueteur))
-            ->assertRedirect();
+        $this->actingAs($enqueteur)
+            ->get(route('suivi-enqueteurs.index'))
+            ->assertForbidden();
     }
 
     private function creerDonnee(
@@ -232,7 +178,6 @@ class SuiviEnqueteursTest extends TestCase
         int $enqueteurId,
         string $statut,
         ?int $menageId = null,
-        ?int $valideParId = null,
     ): int {
         return (int) DB::table('donnees_a_traiter')->insertGetId([
             'type' => $type,
@@ -242,9 +187,33 @@ class SuiviEnqueteursTest extends TestCase
             'payload' => '{}',
             'statut' => $statut,
             'traite_at' => $statut === 'traite' ? now() : null,
-            'traite_par_id' => $valideParId,
             'created_at' => now(),
             'updated_at' => now(),
+        ]);
+    }
+
+    private function creerReponse(Menage $menage): ReponseQuestionnaire
+    {
+        $sequence = DB::table('questions')->count() + 1;
+        $versionId = DB::table('questionnaire_versions')->insertGetId([
+            'nom' => "Version test {$sequence}",
+            'actif' => true,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        $questionId = DB::table('questions')->insertGetId([
+            'questionnaire_version_id' => $versionId,
+            'code' => "question-test-{$sequence}",
+            'libelle' => 'Question test',
+            'type' => 'texte',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        return ReponseQuestionnaire::create([
+            'menage_id' => $menage->id,
+            'question_id' => $questionId,
+            'valeur' => 'Réponse test',
         ]);
     }
 
