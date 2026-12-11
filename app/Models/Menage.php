@@ -98,7 +98,7 @@ public function scopeVisiblePour(Builder $query, User $utilisateur): Builder
                 return;
             }
 
-            $q->whereIn('colline_id', $collineIds)
+            $q->whereIn('menages.colline_id', $collineIds)
                 ->orWhereHas('collines', fn (Builder $colline) => $colline->whereIn('collines.id', $collineIds));
         }),
 

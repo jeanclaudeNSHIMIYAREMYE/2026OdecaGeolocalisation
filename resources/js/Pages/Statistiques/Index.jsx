@@ -635,9 +635,6 @@ export default function Index({
 
                     <div className="flex flex-wrap items-center justify-between gap-3">
                         <h3 className="text-sm font-semibold text-gray-800">Résumé global</h3>
-                        <a href={route('rapports.xlsx', filtres)} className="rounded-lg bg-green-700 px-4 py-2 text-sm font-semibold text-white hover:bg-green-800">
-                            Exporter Excel
-                        </a>
                     </div>
 
                     <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-8">

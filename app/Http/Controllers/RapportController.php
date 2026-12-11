@@ -170,6 +170,92 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
         return $resultat;
     }
 
+    private function enqueteurUniqueParCollineQuery(): \Illuminate\Database\Query\Builder
+    {
+        return DB::table('colline_user')
+            ->join('users as affectation_enqueteurs', 'affectation_enqueteurs.id', '=', 'colline_user.user_id')
+            ->where('affectation_enqueteurs.role', 'enqueteur')
+            ->select('colline_user.colline_id')
+            ->selectRaw('MIN(affectation_enqueteurs.id) as enqueteur_id')
+            ->groupBy('colline_user.colline_id')
+            ->havingRaw('COUNT(DISTINCT affectation_enqueteurs.id) = 1');
+    }
+
+    /**
+     * Retourne les collines accessibles au compte connecté.
+     * - Admin / superviseur national : null (périmètre national).
+     * - Superviseur provincial : collines de sa province.
+     * - Superviseur communal : intersection entre ses collines autorisées
+     *   et les collines des communes qui lui sont attribuées.
+     * - Tout autre rôle : tableau vide (aucune donnée de rapport).
+     */
+    private function collinesIdsVisiblesPour(User $utilisateur): ?array
+    {
+        if (in_array($utilisateur->role, ['admin', 'administrateur', 'superviseur_national'], true)) {
+            return null;
+        }
+
+        if ($utilisateur->role === 'superviseur_provincial') {
+            if (! $utilisateur->province_id) {
+                return [];
+            }
+
+            return Colline::query()
+                ->whereHas('zone.commune', fn ($q) => $q->where('province_id', $utilisateur->province_id))
+                ->pluck('collines.id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+        }
+
+        if ($utilisateur->role === 'superviseur_communal') {
+            $communeIds = collect($utilisateur->communesIds())->map(fn ($id) => (int) $id)->unique()->values();
+            $collinesAutorisees = collect($utilisateur->collinesIdsAutorisees())->map(fn ($id) => (int) $id)->unique()->values();
+
+            if ($communeIds->isEmpty() || $collinesAutorisees->isEmpty()) {
+                return [];
+            }
+
+            return Colline::query()
+                ->whereIn('collines.id', $collinesAutorisees)
+                ->whereHas('zone', fn ($q) => $q->whereIn('commune_id', $communeIds))
+                ->pluck('collines.id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+        }
+
+        return [];
+    }
+
+    /**
+     * Retourne les enquêteurs confirmés directement rattachés au superviseur
+     * connecté et affectés à au moins une colline de son périmètre.
+     * null signifie qu'il n'y a pas de restriction (administration nationale).
+     */
+    private function enqueteurIdsVisiblesPour(User $utilisateur, ?array $collineIds = null): ?array
+    {
+        if (in_array($utilisateur->role, ['admin', 'administrateur', 'superviseur_national'], true)) {
+            return null;
+        }
+
+        if (! in_array($utilisateur->role, ['superviseur_provincial', 'superviseur_communal'], true)) {
+            return [];
+        }
+
+        $collineIds ??= $this->collinesIdsVisiblesPour($utilisateur);
+        if (empty($collineIds)) {
+            return [];
+        }
+
+        return User::query()
+            ->where('role', 'enqueteur')
+            ->where('superviseur_id', $utilisateur->id)
+            ->whereNotNull('affectation_confirmee_at')
+            ->whereHas('collines', fn ($q) => $q->whereIn('collines.id', $collineIds))
+            ->pluck('users.id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+    }
+
     /**
      * Construit la requête des parcelles géolocalisées selon les filtres
      * du module Rapports : province, enquêteur + intervalle de dates
@@ -177,15 +263,24 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
      * d'un champ dédié dans le schéma actuel), ou recherche d'un ménage
      * précis (code ou nom du chef de ménage).
      *
-     * Comme partout ailleurs, Parcelle::query() applique déjà
-     * automatiquement le scope territorial — sans effet ici puisque
-     * ce module est de toute façon réservé aux admins (portée nationale).
+     * Le périmètre du compte connecté est appliqué explicitement ci-dessous :
+     * un superviseur ne peut consulter que les parcelles de ses enquêteurs
+     * confirmés et de ses collines autorisées. Les filtres de la requête
+     * s'ajoutent à ce périmètre sans jamais pouvoir l'élargir.
      */
     private function parcellesFiltrees(Request $request)
     {
         $filtres = $request->only(['province_id', 'commune_id', 'zone_id', 'colline_id', 'enqueteur_id', 'date_debut', 'date_fin', 'menage']);
 
-        return Parcelle::query()
+        $utilisateur = $request->user();
+        $collineIdsVisibles = $utilisateur
+            ? $this->collinesIdsVisiblesPour($utilisateur)
+            : [];
+        $enqueteurIdsVisibles = $utilisateur
+            ? $this->enqueteurIdsVisiblesPour($utilisateur, $collineIdsVisibles)
+            : [];
+
+        $requete = Parcelle::query()
             ->select([
                 'id',
                 'menage_id',
@@ -231,13 +326,29 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
                 'menage.colline.zone.commune',
                 fn($q) => $q->where('province_id', $v)
             ))
-            ->when($filtres['enqueteur_id'] ?? null, fn($q, $v) => $q->where(function ($q) use ($v) {
-                $q->where('enqueteur_id', $v)
-                    ->orWhere(function ($legacy) use ($v) {
-                        $legacy->whereNull('enqueteur_id')
-                            ->whereHas('menage', fn ($menage) => $menage->where('enqueteur_id', $v));
-                    });
-            }))
+            ->when($filtres['enqueteur_id'] ?? null, function ($query, $enqueteurId): void {
+                $affectationsUniques = DB::query()
+                    ->fromSub($this->enqueteurUniqueParCollineQuery(), 'affectations_uniques')
+                    ->where('affectations_uniques.enqueteur_id', $enqueteurId)
+                    ->select('affectations_uniques.colline_id');
+
+                $query->where(function ($query) use ($enqueteurId, $affectationsUniques): void {
+                    $query->where('parcelles.enqueteur_id', $enqueteurId)
+                        ->orWhere(function ($query) use ($enqueteurId, $affectationsUniques): void {
+                            $query->whereNull('parcelles.enqueteur_id')
+                                ->whereHas('menage', function ($menage) use ($enqueteurId, $affectationsUniques): void {
+                                    $menage->where('menages.enqueteur_id', $enqueteurId)
+                                        ->orWhere(function ($menage) use ($enqueteurId, $affectationsUniques): void {
+                                            $menage->whereNull('menages.enqueteur_id')
+                                                ->whereIn(
+                                                    'menages.colline_id',
+                                                    clone $affectationsUniques
+                                                );
+                                        });
+                                });
+                        });
+                });
+            })
             ->when($filtres['date_debut'] ?? null, fn($q, $v) => $q->whereDate('parcelles.created_at', '>=', $v))
             ->when($filtres['date_fin'] ?? null, fn($q, $v) => $q->whereDate('parcelles.created_at', '<=', $v))
             ->when($filtres['menage'] ?? null, fn($q, $v) => $q->whereHas(
@@ -246,6 +357,19 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
                     ->orWhereRaw('LOWER(nom_chef_menage) LIKE ?', ['%'.mb_strtolower($v).'%'])
                     ->orWhereRaw('LOWER(prenom_chef_menage) LIKE ?', ['%'.mb_strtolower($v).'%'])
             ));
+
+        // Sécurité obligatoire : les filtres de l'URL ne peuvent jamais
+        // sortir du périmètre territorial et hiérarchique de l'utilisateur.
+        if ($utilisateur && $collineIdsVisibles !== null) {
+            if (empty($collineIdsVisibles) || empty($enqueteurIdsVisibles)) {
+                $requete->whereRaw('1 = 0');
+            } else {
+                $requete->whereIn('parcelles.enqueteur_id', $enqueteurIdsVisibles)
+                    ->whereHas('menage', fn ($q) => $q->whereIn('menages.colline_id', $collineIdsVisibles));
+            }
+        }
+
+        return $requete;
     }
 
     /**
@@ -261,26 +385,14 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
 
         $utilisateur ??= request()->user();
 
-        if ($utilisateur?->role === 'superviseur_provincial') {
-            if (!$utilisateur->province_id) {
+        if (in_array($utilisateur?->role, ['superviseur_provincial', 'superviseur_communal'], true)) {
+            $idsVisibles = $this->enqueteurIdsVisiblesPour($utilisateur);
+            if (empty($idsVisibles)) {
                 return $query->whereRaw('1 = 0')->orderBy('name')->get(['id', 'name', 'actif']);
             }
-
-            $query->whereHas(
-                'collines.zone.commune',
-                fn ($q) => $q->where('province_id', $utilisateur->province_id)
-            );
-        } elseif ($utilisateur?->role === 'superviseur_communal') {
-            $collineIds = $utilisateur->collinesIdsAutorisees();
-
-            if (empty($collineIds)) {
-                return $query->whereRaw('1 = 0')->orderBy('name')->get(['id', 'name', 'actif']);
-            }
-
-            $query->whereHas(
-                'collines',
-                fn ($q) => $q->whereIn('collines.id', $collineIds)
-            );
+            $query->whereIn('users.id', $idsVisibles);
+        } elseif ($utilisateur && ! in_array($utilisateur->role, ['admin', 'administrateur', 'superviseur_national'], true)) {
+            return $query->whereRaw('1 = 0')->orderBy('name')->get(['id', 'name', 'actif']);
         }
 
         if ($collineId = $filtres['colline_id'] ?? null) {
@@ -527,12 +639,13 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
     }
 
     /**
-     * Rapport analytique — classeur Excel à deux feuilles : données
-     * brutes complètes + synthèse par province, pour analyse/statistiques.
+     * Données globales — classeur Excel avec les données brutes et les
+     * synthèses par province et par territoire/enquêteur.
      */
     public function xlsx(Request $request)
     {
         set_time_limit(180);
+        ini_set('memory_limit', '512M');
 
         $parcelles = $this->parcellesFiltrees($request)->get();
         $collineIds = $parcelles->pluck('menage.colline_id')->filter()->unique()->map(fn ($id) => (int) $id)->values()->all();
@@ -664,66 +777,538 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
             $feuilleSynthese->getColumnDimension($colonne)->setAutoSize(true);
         }
 
-        // --- Feuille 3 : synthèse par enquêteur ---
+        // --- Feuille 3 : synthèse par territoire et enquêteur ---
+        //
+        // Deux responsabilités distinctes :
+        // 1. Recensement : menages.enqueteur_id, avec fallback vers
+        //    l'unique enquêteur affecté à la colline.
+        // 2. Géolocalisation : exclusivement parcelles.enqueteur_id.
+        //    On ne réattribue JAMAIS une parcelle à l'enquêteur du ménage
+        //    ni à l'enquêteur affecté à la colline.
         $feuilleEnqueteurs = $classeur->createSheet();
         $feuilleEnqueteurs->setTitle('Synthèse par enquêteur');
         $feuilleEnqueteurs->fromArray([
-            'Nom superviseur',
-            "Jours d'activite",
-            'Moyenne parcelles / jour',
-            'Pré-enregistrés',
-            'Terrain',
+            'Province(s) affectée(s)',
+            'Commune(s) affectée(s)',
+            'Zone(s) affectée(s)',
+            'Colline(s) affectée(s)',
+            'Nom et prénom de l’enquêteur',
+            'Caféiculteurs pré-enregistrés',
+            'Nouveaux caféiculteurs',
+            'Total caféiculteurs recensés',
+            'Parcelles réellement géolocalisées',
             'Enquêteur ID',
-            'Nom de l’enquêteur',
-            'Nombre de parcelles',
-            'Nombre de Caféiculteurs',
+            'Nom(s) superviseur(s)',
+            "Jours d'activité géolocalisation",
+            'Moyenne parcelles / jour',
             'Total pieds de café',
             'Superficie totale (ha)',
         ], null, 'A1');
 
-        $parEnqueteur = $parcelles->groupBy(
-            fn ($p) => $p->enqueteur_id ?? $p->menage->enqueteur_id ?? 0
+        $filtresSynthese = $request->only([
+            'province_id',
+            'commune_id',
+            'zone_id',
+            'colline_id',
+            'enqueteur_id',
+            'date_debut',
+            'date_fin',
+            'menage',
+        ]);
+
+        /*
+         * PARTIE A — RECENSEMENT DES MÉNAGES
+         *
+         * L'enquêteur du recensement est :
+         * - menages.enqueteur_id lorsqu'il est renseigné ;
+         * - sinon l'unique enquêteur affecté à la colline, uniquement
+         *   lorsqu'une seule affectation existe.
+         */
+        $utilisateurConnecte = $request->user();
+        $collinesVisiblesRapport = $this->collinesIdsVisiblesPour($utilisateurConnecte);
+        $enqueteursVisiblesRapport = $this->enqueteurIdsVisiblesPour($utilisateurConnecte, $collinesVisiblesRapport);
+
+        $affectationsUniquesParColline = $this->enqueteurUniqueParCollineQuery();
+        $enqueteurRecensementEffectif = 'COALESCE(menages.enqueteur_id, affectations_uniques.enqueteur_id)';
+
+        $syntheseMenages = Menage::query()
+            ->join('collines', 'menages.colline_id', '=', 'collines.id')
+            ->join('zones', 'collines.zone_id', '=', 'zones.id')
+            ->join('communes', 'zones.commune_id', '=', 'communes.id')
+            ->join('provinces', 'communes.province_id', '=', 'provinces.id')
+            ->leftJoinSub(
+                $affectationsUniquesParColline,
+                'affectations_uniques',
+                fn ($join) => $join->on('affectations_uniques.colline_id', '=', 'menages.colline_id')
+            )
+            ->leftJoin('users as synthese_enqueteurs', function ($join) use ($enqueteurRecensementEffectif): void {
+                $join->on('synthese_enqueteurs.id', '=', DB::raw($enqueteurRecensementEffectif));
+            })
+            ->select([
+                'menages.colline_id',
+                'provinces.nom as province',
+                'communes.nom as commune',
+                'zones.nom as zone',
+                'collines.nom as colline',
+                'synthese_enqueteurs.name as nom_enqueteur',
+            ])
+            ->selectRaw("{$enqueteurRecensementEffectif} as enqueteur_id")
+            ->selectRaw("COUNT(DISTINCT CASE WHEN menages.source = 'pre_enregistre' THEN menages.id END) as pre_enregistres")
+            ->selectRaw("COUNT(DISTINCT CASE WHEN menages.source = 'terrain' THEN menages.id END) as nouveaux")
+            ->selectRaw('COUNT(DISTINCT menages.id) as total_menages')
+            ->when($collinesVisiblesRapport !== null, function ($query) use ($collinesVisiblesRapport): void {
+                if (empty($collinesVisiblesRapport)) {
+                    $query->whereRaw('1 = 0');
+                } else {
+                    $query->whereIn('menages.colline_id', $collinesVisiblesRapport);
+                }
+            })
+            ->when($enqueteursVisiblesRapport !== null, function ($query) use ($enqueteursVisiblesRapport, $enqueteurRecensementEffectif): void {
+                if (empty($enqueteursVisiblesRapport)) {
+                    $query->whereRaw('1 = 0');
+                } else {
+                    $query->whereIn(DB::raw($enqueteurRecensementEffectif), $enqueteursVisiblesRapport);
+                }
+            })
+            ->when($filtresSynthese['province_id'] ?? null, fn ($query, $id) => $query->where('provinces.id', $id))
+            ->when($filtresSynthese['commune_id'] ?? null, fn ($query, $id) => $query->where('communes.id', $id))
+            ->when($filtresSynthese['zone_id'] ?? null, fn ($query, $id) => $query->where('zones.id', $id))
+            ->when($filtresSynthese['colline_id'] ?? null, fn ($query, $id) => $query->where('collines.id', $id))
+            ->when($filtresSynthese['enqueteur_id'] ?? null, fn ($query, $id) => $query->whereRaw("{$enqueteurRecensementEffectif} = ?", [$id]))
+            ->when($filtresSynthese['date_debut'] ?? null, fn ($query, $date) => $query->whereDate('menages.created_at', '>=', $date))
+            ->when($filtresSynthese['date_fin'] ?? null, fn ($query, $date) => $query->whereDate('menages.created_at', '<=', $date))
+            ->when($filtresSynthese['menage'] ?? null, function ($query, $terme): void {
+                $terme = '%' . mb_strtolower($terme) . '%';
+                $query->where(function ($recherche) use ($terme): void {
+                    $recherche->whereRaw('LOWER(menages.code_menage) LIKE ?', [$terme])
+                        ->orWhereRaw('LOWER(menages.nom_chef_menage) LIKE ?', [$terme])
+                        ->orWhereRaw('LOWER(menages.prenom_chef_menage) LIKE ?', [$terme]);
+                });
+            })
+            ->groupBy(
+                'menages.colline_id',
+                'provinces.nom',
+                'communes.nom',
+                'zones.nom',
+                'collines.nom',
+                'synthese_enqueteurs.name'
+            )
+            ->groupByRaw($enqueteurRecensementEffectif)
+            ->get();
+
+        $collinesSynthese = $syntheseMenages->pluck('colline_id')
+            ->merge($collineIds)
+            ->unique()
+            ->map(fn ($id) => (int) $id)
+            ->values()
+            ->all();
+
+        $superviseursParColline = $this->superviseursParColline($collinesSynthese);
+
+        $lignesSynthese = [];
+
+        foreach ($syntheseMenages as $stats) {
+            $enqueteurId = (int) ($stats->enqueteur_id ?? 0);
+            $cle = (int) $stats->colline_id . ':' . $enqueteurId;
+
+            $lignesSynthese[$cle] = [
+                'province' => $stats->province,
+                'commune' => $stats->commune,
+                'zone' => $stats->zone,
+                'colline' => $stats->colline,
+                'enqueteur' => $stats->nom_enqueteur ?? 'Non affecté',
+                'pre_enregistres' => (int) $stats->pre_enregistres,
+                'nouveaux' => (int) $stats->nouveaux,
+                'total_menages' => (int) $stats->total_menages,
+                'total_parcelles' => 0,
+                'enqueteur_id' => $enqueteurId ?: null,
+                'superviseur' => $superviseursParColline[$stats->colline_id]['name'] ?? 'Non affecté',
+                'jours_activite' => 0,
+                'moyenne_parcelles' => 0,
+                'total_pieds' => 0,
+                'superficie' => 0,
+            ];
+        }
+
+        /*
+         * PARTIE B — GÉOLOCALISATION RÉELLE
+         *
+         * IMPORTANT : la colonne de référence est exclusivement
+         * parcelles.enqueteur_id. Les parcelles sans enquêteur restent
+         * dans une ligne "Non attribué" lorsque le filtre enquêteur
+         * n'est pas utilisé.
+         *
+         * parcellesFiltrees() applique déjà les filtres géographiques,
+         * de dates et de ménage. Son filtre enquêteur accepte aussi les
+         * anciennes affectations de recensement ; on applique donc ici
+         * un second filtre strict pour la statistique de géolocalisation.
+         */
+        $parcellesPourSynthese = $parcelles;
+
+        if (! empty($filtresSynthese['enqueteur_id'])) {
+            $enqueteurFiltre = (int) $filtresSynthese['enqueteur_id'];
+
+            $parcellesPourSynthese = $parcellesPourSynthese
+                ->filter(fn ($parcelle) => (int) $parcelle->enqueteur_id === $enqueteurFiltre)
+                ->values();
+        }
+
+        $parcellesParTerritoireEtGeolocalisateur = $parcellesPourSynthese->groupBy(
+            fn ($parcelle) => (int) $parcelle->menage->colline_id . ':'
+                . (int) ($parcelle->enqueteur_id ?? 0)
         );
-        $ligne = 2;
 
-        foreach ($parEnqueteur as $enqueteurId => $groupe) {
-            $enqueteur = $groupe->first()->enqueteur
-                ?? $groupe->first()->menage->enqueteur;
-            $superviseurs = $groupe
-                ->map(fn ($p) => $superviseursParColline[$p->menage->colline_id]['name'] ?? 'Non affecté')
+        foreach ($parcellesParTerritoireEtGeolocalisateur as $cle => $groupe) {
+            /** @var \App\Models\Parcelle $premiereParcelle */
+            $premiereParcelle = $groupe->first();
+            $menage = $premiereParcelle->menage;
+            $colline = $menage->colline;
+            $enqueteurId = $premiereParcelle->enqueteur_id
+                ? (int) $premiereParcelle->enqueteur_id
+                : 0;
+
+            // Nom de l'enquêteur qui a réellement géolocalisé les parcelles.
+            // Aucune reprise du nom de l'enquêteur du ménage.
+            $nomGeolocalisateur = $premiereParcelle->enqueteur?->name ?? 'Non attribué';
+
+            if (! isset($lignesSynthese[$cle])) {
+                $lignesSynthese[$cle] = [
+                    'province' => $colline?->zone?->commune?->province?->nom ?? 'Non renseigné',
+                    'commune' => $colline?->zone?->commune?->nom ?? 'Non renseigné',
+                    'zone' => $colline?->zone?->nom ?? 'Non renseigné',
+                    'colline' => $colline?->nom ?? 'Non renseignée',
+                    'enqueteur' => $nomGeolocalisateur,
+                    'pre_enregistres' => 0,
+                    'nouveaux' => 0,
+                    'total_menages' => 0,
+                    'total_parcelles' => 0,
+                    'enqueteur_id' => $enqueteurId ?: null,
+                    'superviseur' => $superviseursParColline[$menage->colline_id]['name'] ?? 'Non affecté',
+                    'jours_activite' => 0,
+                    'moyenne_parcelles' => 0,
+                    'total_pieds' => 0,
+                    'superficie' => 0,
+                ];
+            }
+
+            // Si le même enquêteur de géolocalisation est affiché,
+            // son nom réel prévaut sur le nom du responsable du recensement.
+            $lignesSynthese[$cle]['enqueteur'] = $nomGeolocalisateur;
+
+            $joursActivite = $groupe->pluck('created_at')
+                ->filter()
+                ->map(fn ($date) => $date->format('Y-m-d'))
                 ->unique()
-                ->values()
-                ->implode(', ');
+                ->count();
 
+            $nombreParcelles = $groupe->count();
+
+            $lignesSynthese[$cle]['total_parcelles'] = $nombreParcelles;
+            $lignesSynthese[$cle]['jours_activite'] = $joursActivite;
+            $lignesSynthese[$cle]['moyenne_parcelles'] = $joursActivite > 0
+                ? round($nombreParcelles / $joursActivite, 2)
+                : 0;
+            $lignesSynthese[$cle]['total_pieds'] = (int) $groupe->sum('nombre_pieds');
+            $lignesSynthese[$cle]['superficie'] = round(
+                $groupe->sum(fn ($parcelle) => $this->superficieHectares($parcelle->polygone) ?? 0),
+                2
+            );
+        }
+
+        /*
+         * REGROUPEMENT FINAL — UNE SEULE LIGNE PAR ENQUÊTEUR.
+         * Toutes les statistiques des différentes collines sont additionnées.
+         * Les affectations territoriales proviennent de colline_user : elles
+         * restent visibles même si une colline n'a encore aucun ménage.
+         */
+        $groupesEnqueteurs = [];
+
+        foreach ($lignesSynthese as $stats) {
+            $id = (int) ($stats['enqueteur_id'] ?? 0);
+            $cle = $id > 0 ? (string) $id : 'non_attribue';
+
+            if (! isset($groupesEnqueteurs[$cle])) {
+                $groupesEnqueteurs[$cle] = [
+                    'enqueteur_id' => $id ?: null,
+                    'enqueteur' => $stats['enqueteur'],
+                    'pre_enregistres' => 0,
+                    'nouveaux' => 0,
+                    'total_menages' => 0,
+                    'total_parcelles' => 0,
+                    'superviseurs' => [],
+                    'total_pieds' => 0,
+                    'superficie' => 0.0,
+                ];
+            }
+
+            $g = &$groupesEnqueteurs[$cle];
+            $g['pre_enregistres'] += (int) $stats['pre_enregistres'];
+            $g['nouveaux'] += (int) $stats['nouveaux'];
+            $g['total_menages'] += (int) $stats['total_menages'];
+            $g['total_parcelles'] += (int) $stats['total_parcelles'];
+            $g['total_pieds'] += (int) $stats['total_pieds'];
+            $g['superficie'] += (float) $stats['superficie'];
+            if (! empty($stats['superviseur']) && $stats['superviseur'] !== 'Non affecté') {
+                $g['superviseurs'][$stats['superviseur']] = $stats['superviseur'];
+            }
+            unset($g);
+        }
+
+        // Charger toutes les collines réellement affectées aux enquêteurs.
+        $affectationsTerritoriales = DB::table('colline_user')
+            ->join('users', 'users.id', '=', 'colline_user.user_id')
+            ->join('collines', 'collines.id', '=', 'colline_user.colline_id')
+            ->join('zones', 'zones.id', '=', 'collines.zone_id')
+            ->join('communes', 'communes.id', '=', 'zones.commune_id')
+            ->join('provinces', 'provinces.id', '=', 'communes.province_id')
+            ->where('users.role', 'enqueteur')
+            // Seuls les enquêteurs dont l'affectation a été confirmée
+            // par un superviseur sont retenus dans cette synthèse.
+            ->whereNotNull('users.affectation_confirmee_at')
+            ->whereNotNull('users.superviseur_id')
+            ->when($enqueteursVisiblesRapport !== null, function ($q) use ($enqueteursVisiblesRapport): void {
+                if (empty($enqueteursVisiblesRapport)) {
+                    $q->whereRaw('1 = 0');
+                } else {
+                    $q->whereIn('users.id', $enqueteursVisiblesRapport);
+                }
+            })
+            ->when($collinesVisiblesRapport !== null, function ($q) use ($collinesVisiblesRapport): void {
+                if (empty($collinesVisiblesRapport)) {
+                    $q->whereRaw('1 = 0');
+                } else {
+                    $q->whereIn('collines.id', $collinesVisiblesRapport);
+                }
+            })
+            ->when($filtresSynthese['enqueteur_id'] ?? null, fn ($q, $id) => $q->where('users.id', $id))
+            ->when($filtresSynthese['province_id'] ?? null, fn ($q, $id) => $q->where('provinces.id', $id))
+            ->when($filtresSynthese['commune_id'] ?? null, fn ($q, $id) => $q->where('communes.id', $id))
+            ->when($filtresSynthese['zone_id'] ?? null, fn ($q, $id) => $q->where('zones.id', $id))
+            ->when($filtresSynthese['colline_id'] ?? null, fn ($q, $id) => $q->where('collines.id', $id))
+            ->orderBy('users.name')
+            ->orderBy('provinces.nom')
+            ->orderBy('communes.nom')
+            ->orderBy('zones.nom')
+            ->orderBy('collines.nom')
+            ->get([
+                'users.id as enqueteur_id',
+                'users.name as enqueteur',
+                'provinces.nom as province',
+                'communes.nom as commune',
+                'zones.id as zone_id',
+                'zones.nom as zone',
+                'collines.id as colline_id',
+                'collines.nom as colline',
+            ]);
+
+        $territoiresParEnqueteur = [];
+        foreach ($affectationsTerritoriales as $affectation) {
+            $id = (int) $affectation->enqueteur_id;
+            $cle = (string) $id;
+            $territoiresParEnqueteur[$cle]['provinces'][$affectation->province] = $affectation->province;
+            $territoiresParEnqueteur[$cle]['communes'][$affectation->commune] = $affectation->commune;
+            $territoiresParEnqueteur[$cle]['zones'][$affectation->zone_id] = $affectation->zone;
+            $territoiresParEnqueteur[$cle]['collines'][$affectation->colline_id] = $affectation->colline;
+
+            if (! isset($groupesEnqueteurs[$cle])) {
+                $groupesEnqueteurs[$cle] = [
+                    'enqueteur_id' => $id,
+                    'enqueteur' => $affectation->enqueteur,
+                    'pre_enregistres' => 0,
+                    'nouveaux' => 0,
+                    'total_menages' => 0,
+                    'total_parcelles' => 0,
+                    'superviseurs' => [],
+                    'total_pieds' => 0,
+                    'superficie' => 0.0,
+                ];
+            }
+        }
+
+        // Les jours sont comptés une seule fois par date et par enquêteur,
+        // même si plusieurs collines ont été visitées le même jour.
+        $joursParEnqueteur = $parcellesPourSynthese
+            ->filter(fn ($p) => $p->enqueteur_id !== null)
+            ->groupBy(fn ($p) => (string) $p->enqueteur_id)
+            ->map(fn ($g) => $g->pluck('created_at')->filter()
+                ->map(fn ($date) => $date->format('Y-m-d'))->unique()->count());
+
+        // Inclure les enquêteurs ayant géolocalisé sans avoir de ménage recensé
+        // attribué, sans transférer ces parcelles à l'enquêteur du ménage.
+        foreach ($parcellesPourSynthese->whereNotNull('enqueteur_id')->groupBy('enqueteur_id') as $id => $groupe) {
+            $cle = (string) $id;
+            if (! isset($groupesEnqueteurs[$cle])) {
+                $premiere = $groupe->first();
+                $groupesEnqueteurs[$cle] = [
+                    'enqueteur_id' => (int) $id,
+                    'enqueteur' => $premiere->enqueteur?->name ?? 'Enquêteur',
+                    'pre_enregistres' => 0,
+                    'nouveaux' => 0,
+                    'total_menages' => 0,
+                    'total_parcelles' => 0,
+                    'superviseurs' => [],
+                    'total_pieds' => 0,
+                    'superficie' => 0.0,
+                ];
+            }
+        }
+
+        // Les nombres de géolocalisation sont calculés exclusivement avec
+        // parcelles.enqueteur_id et remplacent les éventuelles valeurs
+        // intermédiaires pour garantir un total exact par géolocalisateur.
+        foreach ($parcellesPourSynthese->groupBy(fn ($p) => $p->enqueteur_id
+            ? (string) $p->enqueteur_id : 'non_attribue') as $cle => $groupe) {
+            if (! isset($groupesEnqueteurs[$cle])) {
+                $premiere = $groupe->first();
+                $id = $premiere->enqueteur_id ? (int) $premiere->enqueteur_id : null;
+                $groupesEnqueteurs[$cle] = [
+                    'enqueteur_id' => $id,
+                    'enqueteur' => $premiere->enqueteur?->name ?? 'Non attribué',
+                    'pre_enregistres' => 0,
+                    'nouveaux' => 0,
+                    'total_menages' => 0,
+                    'total_parcelles' => 0,
+                    'superviseurs' => [],
+                    'total_pieds' => 0,
+                    'superficie' => 0.0,
+                ];
+            }
+            $groupesEnqueteurs[$cle]['total_parcelles'] = $groupe->count();
+            $groupesEnqueteurs[$cle]['total_pieds'] = (int) $groupe->sum('nombre_pieds');
+            $groupesEnqueteurs[$cle]['superficie'] = round(
+                $groupe->sum(fn ($p) => $this->superficieHectares($p->polygone) ?? 0), 2
+            );
+            if ($groupesEnqueteurs[$cle]['enqueteur'] === 'Non affecté') {
+                $groupesEnqueteurs[$cle]['enqueteur'] = 'Non attribué';
+            }
+        }
+
+        // La synthèse ne conserve que les enquêteurs effectivement affectés
+        // à au moins une colline ET dont l'affectation a été confirmée.
+        // Le filtre est basé sur users.affectation_confirmee_at et le pivot
+        // colline_user, conformément au workflow de UserController.
+        $idsEnqueteursConfirmes = array_fill_keys(array_keys($territoiresParEnqueteur), true);
+        $groupesEnqueteurs = array_intersect_key($groupesEnqueteurs, $idsEnqueteursConfirmes);
+        uasort(
+            $groupesEnqueteurs,
+            fn (array $a, array $b): int => strcasecmp($a['enqueteur'], $b['enqueteur'])
+        );
+
+        // Le superviseur affiché est le responsable directement associé dans
+        // users.superviseur_id. On ne l'affiche que pour une affectation confirmée.
+        // UserController valide la couverture territoriale du superviseur lors
+        // de l'association et de la confirmation de l'enquêteur.
+        $idsEnqueteurs = collect($groupesEnqueteurs)
+            ->pluck('enqueteur_id')
+            ->filter()
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->values();
+
+        $superviseursParEnqueteur = DB::table('users as enqueteurs')
+            ->join('users as superviseurs', 'superviseurs.id', '=', 'enqueteurs.superviseur_id')
+            ->whereIn('enqueteurs.id', $idsEnqueteurs)
+            ->whereNotNull('enqueteurs.affectation_confirmee_at')
+            ->get([
+                'enqueteurs.id as enqueteur_id',
+                'enqueteurs.superviseur_id',
+                'enqueteurs.affectation_confirmee_at',
+                'superviseurs.name as nom_superviseur',
+                'superviseurs.role as role_superviseur',
+            ])
+            ->keyBy('enqueteur_id');
+
+        $ligne = 2;
+        foreach ($groupesEnqueteurs as $cle => $stats) {
+            $territoire = $territoiresParEnqueteur[$cle] ?? [];
+            $zonesAffectees = array_values($territoire['zones'] ?? []);
+            $collinesAffectees = array_values($territoire['collines'] ?? []);
+            $superviseurLie = $superviseursParEnqueteur->get((int) ($stats['enqueteur_id'] ?? 0));
+
+            $jours = (int) ($joursParEnqueteur[$cle] ?? 0);
+            $moyenne = $jours > 0 ? round($stats['total_parcelles'] / $jours, 2) : 0;
             $feuilleEnqueteurs->fromArray([
-                $superviseurs,
-                $groupe->pluck('created_at')->filter()->map(fn ($date) => $date->format('Y-m-d'))->unique()->count(),
-                $groupe->pluck('created_at')->filter()->map(fn ($date) => $date->format('Y-m-d'))->unique()->count() > 0
-                    ? round($groupe->count() / $groupe->pluck('created_at')->filter()->map(fn ($date) => $date->format('Y-m-d'))->unique()->count(), 2)
-                    : 0,
-                $groupe->filter(fn ($p) => $p->menage->source === 'pre_enregistre')->pluck('menage_id')->unique()->count(),
-                $groupe->filter(fn ($p) => $p->menage->source === 'terrain')->pluck('menage_id')->unique()->count(),
-                $enqueteurId ?: null,
-                $enqueteur?->name ?? 'Non affecté',
-                $groupe->count(),
-                $groupe->pluck('menage_id')->unique()->count(),
-                (int) $groupe->sum('nombre_pieds'),
-                round($groupe->sum(fn ($p) => $this->superficieHectares($p->polygone) ?? 0), 2),
+                implode(', ', array_values($territoire['provinces'] ?? [])) ?: '-',
+                implode(', ', array_values($territoire['communes'] ?? [])) ?: '-',
+                implode(', ', $zonesAffectees) ?: '-',
+                implode(', ', $collinesAffectees) ?: 'Aucune colline affectée',
+                $stats['enqueteur'],
+                $stats['pre_enregistres'],
+                $stats['nouveaux'],
+                $stats['total_menages'],
+                $stats['total_parcelles'],
+                $stats['enqueteur_id'] ?? '-',
+                $superviseurLie?->nom_superviseur ?? 'Non associé / non confirmé',
+                $jours,
+                $moyenne,
+                $stats['total_pieds'],
+                round($stats['superficie'], 2),
             ], null, "A{$ligne}");
             $ligne++;
         }
 
-        $feuilleEnqueteurs->getStyle('A1:K1')->applyFromArray([
-            'font' => ['bold' => true, 'color' => ['rgb' => 'FFFFFF']],
-            'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => 'CE1126']],
+        $derniereLigneEnqueteurs = max(1, $ligne - 1);
+
+        $feuilleEnqueteurs->getStyle('A1:O1')->applyFromArray([
+            'font' => ['bold' => true, 'color' => ['rgb' => 'FFFFFF'], 'size' => 11],
+            'fill' => [
+                'fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID,
+                'startColor' => ['rgb' => '14532D'],
+            ],
+            'alignment' => [
+                'horizontal' => \PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_CENTER,
+                'vertical' => \PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER,
+                'wrapText' => true,
+            ],
         ]);
-        foreach (range('A', 'K') as $colonne) {
+        $feuilleEnqueteurs->getStyle("A1:O{$derniereLigneEnqueteurs}")
+            ->getAlignment()->setVertical(\PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER);
+        $feuilleEnqueteurs->getStyle("A2:D{$derniereLigneEnqueteurs}")->getAlignment()->setWrapText(true);
+        $feuilleEnqueteurs->getStyle("K2:K{$derniereLigneEnqueteurs}")->getAlignment()->setWrapText(true);
+        $feuilleEnqueteurs->getRowDimension(1)->setRowHeight(42);
+        $feuilleEnqueteurs->freezePane('A2');
+        $feuilleEnqueteurs->setAutoFilter("A1:O{$derniereLigneEnqueteurs}");
+
+        if ($derniereLigneEnqueteurs > 1) {
+            $feuilleEnqueteurs->getStyle("A2:O{$derniereLigneEnqueteurs}")->applyFromArray([
+                'borders' => [
+                    'bottom' => [
+                        'borderStyle' => \PhpOffice\PhpSpreadsheet\Style\Border::BORDER_HAIR,
+                        'color' => ['rgb' => 'D1D5DB'],
+                    ],
+                ],
+            ]);
+            $feuilleEnqueteurs->getStyle("F2:J{$derniereLigneEnqueteurs}")
+                ->getAlignment()->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_RIGHT);
+            $feuilleEnqueteurs->getStyle("L2:O{$derniereLigneEnqueteurs}")
+                ->getAlignment()->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_RIGHT);
+            $feuilleEnqueteurs->getStyle("F2:J{$derniereLigneEnqueteurs}")
+                ->getNumberFormat()->setFormatCode('#,##0');
+            $feuilleEnqueteurs->getStyle("L2:L{$derniereLigneEnqueteurs}")
+                ->getNumberFormat()->setFormatCode('#,##0');
+            $feuilleEnqueteurs->getStyle("M2:M{$derniereLigneEnqueteurs}")
+                ->getNumberFormat()->setFormatCode('#,##0.00');
+            $feuilleEnqueteurs->getStyle("N2:N{$derniereLigneEnqueteurs}")
+                ->getNumberFormat()->setFormatCode('#,##0');
+            $feuilleEnqueteurs->getStyle("O2:O{$derniereLigneEnqueteurs}")
+                ->getNumberFormat()->setFormatCode('#,##0.00');
+        }
+
+        foreach (range('A', 'O') as $colonne) {
             $feuilleEnqueteurs->getColumnDimension($colonne)->setAutoSize(true);
+        }
+        $feuilleEnqueteurs->getColumnDimension('A')->setWidth(24);
+        $feuilleEnqueteurs->getColumnDimension('B')->setWidth(24);
+        $feuilleEnqueteurs->getColumnDimension('C')->setWidth(28);
+        $feuilleEnqueteurs->getColumnDimension('D')->setWidth(55);
+        $feuilleEnqueteurs->getColumnDimension('K')->setWidth(30);
+        for ($numeroLigne = 2; $numeroLigne <= $derniereLigneEnqueteurs; $numeroLigne++) {
+            $feuilleEnqueteurs->getRowDimension($numeroLigne)->setRowHeight(45);
         }
 
         $classeur->setActiveSheetIndex(0);
 
-        $nomFichier = 'rapport_analytique_' . now()->format('Y-m-d_His') . '.xlsx';
+        $nomFichier = 'donnees_globales_' . now()->format('Y-m-d_His') . '.xlsx';
 
         return response()->streamDownload(function () use ($classeur) {
             (new \PhpOffice\PhpSpreadsheet\Writer\Xlsx($classeur))->save('php://output');

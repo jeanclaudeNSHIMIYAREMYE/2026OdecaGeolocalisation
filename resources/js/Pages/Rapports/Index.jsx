@@ -368,7 +368,7 @@ export default function Index({
     const exports = [
         { titre: 'Rapport général', format: 'PDF', route: 'rapports.pdf', usage: 'Direction, archivage, impression' },
         { titre: "Rapport d'avancement territorial", format: 'Excel (.xlsx)', route: 'rapports.avancement-xlsx', usage: 'Suivi par commune, zone et colline' },
-        { titre: 'Rapport analytique', format: 'Excel (.xlsx)', route: 'rapports.xlsx', usage: 'Analyse et statistiques' },
+        { titre: 'Données globales', format: 'Excel (.xlsx)', route: 'rapports.xlsx', usage: 'Données géolocalisées et synthèse par territoire et enquêteur' },
         { titre: 'Données brutes', format: 'CSV', route: 'rapports.csv', usage: 'Traitement Excel / Power BI' },
         { titre: 'Données cartographiques', format: 'KML', route: 'rapports.kml', usage: 'Google Earth' },
         { titre: 'Données géographiques', format: 'GeoJSON', route: 'rapports.geojson', usage: 'SIG et cartes web' },
