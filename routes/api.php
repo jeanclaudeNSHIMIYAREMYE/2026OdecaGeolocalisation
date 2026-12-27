@@ -20,9 +20,9 @@ use Illuminate\Support\Facades\Route;
 |--------------------------------------------------------------------------
 */
 
-Route::prefix('v1')
-    ->name('api.v1.')
-    ->group(function () {
+//Route::prefix('v1')
+   // ->name('api.v1.')
+    //->group(function () {
 
         /*
         |--------------------------------------------------------------------------
@@ -30,17 +30,17 @@ Route::prefix('v1')
         |--------------------------------------------------------------------------
         */
 
-        Route::post('/login', [AuthController::class, 'login'])
-            ->name('login');
+        //Route::post('/login', [AuthController::class, 'login'])
+           // ->name('login');
 
-        Route::get('/ping', function () {
-            return response()->json(['status' => 'ok']);
-        });
+       // Route::get('/ping', function () {
+        //    return response()->json(['status' => 'ok']);
+       // });
 
-        Route::get('/diagnostic-database', [
-            ReponseController::class,
-            'diagnosticSqlite'
-        ]);
+       // Route::get('/diagnostic-database', [
+         //   ReponseController::class,
+          //  'diagnosticSqlite'
+        //]);
 
         /*
         |--------------------------------------------------------------------------
@@ -48,23 +48,23 @@ Route::prefix('v1')
         |--------------------------------------------------------------------------
         */
 
-        Route::prefix('geo')->name('geo.')->group(function () {
+        //Route::prefix('geo')->name('geo.')->group(function () {
 
-            Route::get('/provinces', [GeoReferenceController::class, 'provinces'])
-                ->name('provinces');
+          //  Route::get('/provinces', [GeoReferenceController::class, 'provinces'])
+             //   ->name('provinces');
 
-            Route::get('/communes', [GeoReferenceController::class, 'communes'])
-                ->name('communes');
+            //Route::get('/communes', [GeoReferenceController::class, 'communes'])
+              //  ->name('communes');
 
-            Route::get('/zones', [GeoReferenceController::class, 'zones'])
-                ->name('zones');
+            //Route::get('/zones', [GeoReferenceController::class, 'zones'])
+              //  ->name('zones');
 
-            Route::get('/collines', [GeoReferenceController::class, 'collines'])
-                ->name('collines');
+            //Route::get('/collines', [GeoReferenceController::class, 'collines'])
+               // ->name('collines');
 
-            Route::get('/arborescence', [GeoReferenceController::class, 'arborescence'])
-                ->name('arborescence');
-        });
+            //Route::get('/arborescence', [GeoReferenceController::class, 'arborescence'])
+              //  ->name('arborescence');
+       // });
 
         /*
         |--------------------------------------------------------------------------
@@ -72,66 +72,66 @@ Route::prefix('v1')
         |--------------------------------------------------------------------------
         */
 
-        Route::middleware('auth:sanctum')->group(function () {
+        //Route::middleware('auth:sanctum')->group(function () {
 
             // Session et compte
-            Route::post('/logout', [AuthController::class, 'logout'])
-                ->name('logout');
+           // Route::post('/logout', [AuthController::class, 'logout'])
+               // ->name('logout');
 
-            Route::get('/me', [AuthController::class, 'me'])
-                ->name('me');
+           // Route::get('/me', [AuthController::class, 'me'])
+             //   ->name('me');
 
             // Questionnaire
-            Route::get('/questionnaire/actif', [
-                QuestionnaireController::class,
-                'actif'
-            ])->name('questionnaire.actif');
+            //Route::get('/questionnaire/actif', [
+               // QuestionnaireController::class,
+                //'actif'
+           // ])->name('questionnaire.actif');
 
             // Ménages
-            Route::apiResource('menages', MenageController::class);
+            //Route::apiResource('menages', MenageController::class);
 
             // Parcelles
-            Route::apiResource('menages.parcelles', ParcelleController::class)
-                ->shallow();
+            //Route::apiResource('menages.parcelles', ParcelleController::class)
+               // ->shallow();
 
             // Accueil
-            Route::get('/accueil', [AccueilController::class, 'index'])
-                ->name('accueil.index');
+            //Route::get('/accueil', [AccueilController::class, 'index'])
+             //   ->name('accueil.index');
 
             // Réponses
-            Route::post('/reponses', [ReponseController::class, 'store'])
-                ->name('reponses.store');
+            //Route::post('/reponses', [ReponseController::class, 'store'])
+              //  ->name('reponses.store');
 
-            Route::post('/reponses/lot', [ReponseController::class, 'storeLot'])
-                ->name('reponses.lot');
+            //Route::post('/reponses/lot', [ReponseController::class, 'storeLot'])
+               // ->name('reponses.lot');
 
-            Route::post('/activites', [ActiviteController::class, 'store'])
-                ->name('activites.store');
+            //Route::post('/activites', [ActiviteController::class, 'store'])
+               // ->name('activites.store');
 
-            Route::middleware('role:admin')
-                ->prefix('admin/donnees-a-traiter')
-                ->name('admin.donnees-a-traiter.')
-                ->group(function () {
-                    Route::get('/', [DonneesATraiterController::class, 'index'])->name('index');
-                    Route::post('/confirmer', [DonneesATraiterController::class, 'confirmer'])
-                        ->name('confirmer');
-                });
+            //Route::middleware('role:admin')
+               // ->prefix('admin/donnees-a-traiter')
+               // ->name('admin.donnees-a-traiter.')
+               // ->group(function () {
+                 //   Route::get('/', [DonneesATraiterController::class, 'index'])->name('index');
+                 //   Route::post('/confirmer', [DonneesATraiterController::class, 'confirmer'])
+                  //      ->name('confirmer');
+               // });
 
             // L'enquêteur met en attente les anciennes données sans enquêteur.
-            Route::get('/enqueteur/donnees-a-verifier', [
-                DonneesAAttribuerController::class,
-                'index',
-            ])->name('enqueteur.donnees-a-verifier');
+           // Route::get('/enqueteur/donnees-a-verifier', [
+             //   DonneesAAttribuerController::class,
+              //  'index',
+            //])->name('enqueteur.donnees-a-verifier');
 
-            Route::post('/enqueteur/donnees-a-verifier/confirmer', [
-                DonneesAAttribuerController::class,
-                'confirmer',
-            ])->name('enqueteur.donnees-a-verifier.confirmer');
+            //Route::post('/enqueteur/donnees-a-verifier/confirmer', [
+             //   DonneesAAttribuerController::class,
+              //  'confirmer',
+            //])->name('enqueteur.donnees-a-verifier.confirmer');
 
-            Route::get('/arborescence/connected', [
-                GeoReferenceController::class,
-                'arborescence'
-            ])->name('arborescence');
+            //Route::get('/arborescence/connected', [
+             //   GeoReferenceController::class,
+             //   'arborescence'
+            //])->name('arborescence');
 
             /*
             |--------------------------------------------------------------------------
@@ -139,15 +139,15 @@ Route::prefix('v1')
             |--------------------------------------------------------------------------
             */
 
-            Route::prefix('sync')
-                ->name('sync.')
-                ->group(function () {
+            //Route::prefix('sync')
+               // ->name('sync.')
+               // ->group(function () {
 
-                    Route::post('/push', [SyncPushController::class, 'push'])
-                        ->name('push');
+                  //  Route::post('/push', [SyncPushController::class, 'push'])
+                      //  ->name('push');
 
-                    Route::get('/pull', [SyncPullController::class, 'pull'])
-                        ->name('pull');
-                });
-        });
-    });
+                   /// Route::get('/pull', [SyncPullController::class, 'pull'])
+                    //    ->name('pull');
+               // });
+       // });
+   /// });

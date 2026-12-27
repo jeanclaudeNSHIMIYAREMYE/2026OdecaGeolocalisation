@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Casts\Attribute;
 
 class Parcelle extends Model
 {
@@ -65,5 +66,20 @@ class Parcelle extends Model
     public function reponses(): HasMany
     {
         return $this->hasMany(ReponseQuestionnaire::class);
+    }
+
+    protected function polygone(): Attribute
+    {
+        return Attribute::make(
+            get: function ($value) {
+                if ($value === null) return null;
+                $d = is_string($value) ? json_decode($value, true) : $value;
+                if (is_string($d)) {            // double encodage
+                    $d = json_decode($d, true);
+                }
+                return is_array($d) ? $d : null;
+            },
+            set: fn ($value) => is_string($value) ? $value : json_encode($value),
+        );
     }
 }

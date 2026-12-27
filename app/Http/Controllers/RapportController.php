@@ -16,37 +16,55 @@ use Inertia\Response;
 
 class RapportController extends Controller
 {
+    /**
+     * Catégorie d'altitude pour la représentation visuelle (couleur) des
+     * exports KML/GeoJSON — permet de repérer en un coup d'œil les
+     * plantations de plaine/colline par rapport à celles en moyenne/haute
+     * montagne. Seuils indicatifs pour le relief burundais (café cultivé
+     * typiquement entre ~1200 et ~2000 m).
+     */
+    private function categorieAltitude(?float $altitude): array
+    {
+        if ($altitude === null) {
+            return ['id' => 'altitude-inconnue', 'label' => 'Altitude non mesurée', 'hex' => '95a5a6'];
+        }
 
-/**
- * Catégorie d'altitude pour la représentation visuelle (couleur) des
- * exports KML/GeoJSON — permet de repérer en un coup d'œil les
- * plantations de plaine/colline par rapport à celles en moyenne/haute
- * montagne. Seuils indicatifs pour le relief burundais (café cultivé
- * typiquement entre ~1200 et ~2000 m).
- */
-private function categorieAltitude(?float $altitude): array
-{
-    if ($altitude === null) {
-        return ['id' => 'altitude-inconnue', 'label' => 'Altitude non mesurée', 'hex' => '95a5a6'];
+        return match (true) {
+            $altitude < 1400 => ['id' => 'altitude-basse', 'label' => 'Basse altitude (< 1400 m)', 'hex' => '2ecc71'],
+            $altitude < 1700 => ['id' => 'altitude-moyenne', 'label' => 'Altitude moyenne (1400–1700 m)', 'hex' => 'f1c40f'],
+            $altitude < 2000 => ['id' => 'altitude-haute', 'label' => 'Haute altitude (1700–2000 m)', 'hex' => 'e67e22'],
+            default => ['id' => 'altitude-montagne', 'label' => 'Très haute altitude / montagne (≥ 2000 m)', 'hex' => '8b4513'],
+        };
     }
 
-    return match (true) {
-        $altitude < 1400 => ['id' => 'altitude-basse', 'label' => 'Basse altitude (< 1400 m)', 'hex' => '2ecc71'],
-        $altitude < 1700 => ['id' => 'altitude-moyenne', 'label' => 'Altitude moyenne (1400–1700 m)', 'hex' => 'f1c40f'],
-        $altitude < 2000 => ['id' => 'altitude-haute', 'label' => 'Haute altitude (1700–2000 m)', 'hex' => 'e67e22'],
-        default => ['id' => 'altitude-montagne', 'label' => 'Très haute altitude / montagne (≥ 2000 m)', 'hex' => '8b4513'],
-    };
-}
+    /** Convertit un hex 'RRGGBB' en couleur KML 'aabbggrr' (ordre inversé). */
+    private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
+    {
+        $rr = substr($hexRrggbb, 0, 2);
+        $gg = substr($hexRrggbb, 2, 2);
+        $bb = substr($hexRrggbb, 4, 2);
 
-/** Convertit un hex 'RRGGBB' en couleur KML 'aabbggrr' (ordre inversé). */
-private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
-{
-    $rr = substr($hexRrggbb, 0, 2);
-    $gg = substr($hexRrggbb, 2, 2);
-    $bb = substr($hexRrggbb, 4, 2);
+        return strtolower($alphaHex . $bb . $gg . $rr);
+    }
 
-    return strtolower($alphaHex . $bb . $gg . $rr);
-}
+    /**
+     * Décode un polygone, même s'il a été encodé deux fois (chaîne JSON
+     * contenant elle-même le tableau JSON). Retourne un tableau ou null.
+     */
+    private function normaliserPolygone(mixed $valeur): ?array
+    {
+        for ($i = 0; $i < 3 && is_string($valeur); $i++) {
+            $valeur = json_decode($valeur, true);
+        }
+
+        return is_array($valeur) ? $valeur : null;
+    }
+
+    /** Polygone d'une parcelle, normalisé (gère le double encodage). */
+    private function polygoneDe(Parcelle $parcelle): ?array
+    {
+        return $this->normaliserPolygone($parcelle->polygone);
+    }
 
     /**
      * Géométrie GeoJSON d'une parcelle : Polygon si un polygone a été
@@ -56,17 +74,17 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
      */
     private function geometrieParcelle(Parcelle $parcelle): array
     {
-        $polygone = $parcelle->polygone; // array de ["latitude" => .., "longitude" => .., "altitude" => ..?] ou null
+        $polygone = $this->polygoneDe($parcelle); // array de ["latitude" => .., "longitude" => .., "altitude" => ..?] ou null
 
         if (is_array($polygone) && count($polygone) >= 3) {
             $coordonnees = array_values(array_map(function ($sommet) {
-                return array_filter([
+                return array_values(array_filter([
                     (float) $sommet['longitude'],
                     (float) $sommet['latitude'],
                     isset($sommet['altitude']) && $sommet['altitude'] !== null
                         ? (float) $sommet['altitude']
                         : null,
-                ], fn($v) => $v !== null);
+                ], fn($v) => $v !== null));
             }, $polygone));
 
             if ($coordonnees[0] !== end($coordonnees)) {
@@ -78,11 +96,11 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
 
         return [
             'type' => 'Point',
-            'coordinates' => array_filter([
+            'coordinates' => array_values(array_filter([
                 (float) $parcelle->longitude,
                 (float) $parcelle->latitude,
                 $parcelle->altitude !== null ? (float) $parcelle->altitude : null,
-            ], fn($v) => $v !== null),
+            ], fn($v) => $v !== null)),
         ];
     }
 
@@ -96,7 +114,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
      */
     private function altitudeParcelle(Parcelle $parcelle): ?float
     {
-        $polygone = $parcelle->polygone;
+        $polygone = $this->polygoneDe($parcelle);
 
         if (is_array($polygone) && count($polygone) >= 3) {
             $altitudes = array_values(array_filter(
@@ -476,7 +494,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
             ->select(['id', 'latitude', 'longitude', 'polygone'])
             ->get()
             ->each(function (Parcelle $parcelle) use (&$superficieTotaleHa, &$pointsPolygoneSansCoordonnees) {
-                $polygone = $parcelle->polygone;
+                $polygone = $this->polygoneDe($parcelle);
                 if (! is_array($polygone) || count($polygone) < 3) {
                     return;
                 }
@@ -498,7 +516,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
             ->get();
 
         $points = $parcellesCarte->map(function (Parcelle $parcelle) {
-            $polygone = $parcelle->polygone;
+            $polygone = $this->polygoneDe($parcelle);
             $estPolygone = is_array($polygone) && count($polygone) >= 3;
 
             if ($estPolygone) {
@@ -624,7 +642,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
     {
         $parcelles = $this->parcellesFiltrees($request)->get();
         $parcelles->each(function (Parcelle $parcelle) {
-            $parcelle->superficie_ha = $this->superficieHectares($parcelle->polygone);
+            $parcelle->superficie_ha = $this->superficieHectares($this->polygoneDe($parcelle));
         });
 
         $pdf = \Barryvdh\DomPDF\Facade\Pdf::loadView('rapports.general-pdf', [
@@ -639,682 +657,465 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
     }
 
     /**
-     * Données globales — classeur Excel avec les données brutes et les
-     * synthèses par province et par territoire/enquêteur.
+     * Données globales — classeur Excel : chaque feuille est produite par
+     * une requête SQL (filtres de l'écran + périmètre du compte appliqués).
      */
     public function xlsx(Request $request)
     {
         set_time_limit(180);
         ini_set('memory_limit', '512M');
 
-        $parcelles = $this->parcellesFiltrees($request)->get();
-        $collineIds = $parcelles->pluck('menage.colline_id')->filter()->unique()->map(fn ($id) => (int) $id)->values()->all();
-        $superviseursParColline = $this->superviseursParColline($collineIds);
+        $utilisateur = $request->user();
+        $collinesVisibles = $this->collinesIdsVisiblesPour($utilisateur);          // null = national
+        $enqueteursVisibles = $this->enqueteurIdsVisiblesPour($utilisateur, $collinesVisibles);
+
+        $f = $this->filtresSql($request);
+        $cte = $this->ctesGlobales($request, $collinesVisibles, $enqueteursVisibles);
+        $superviseursParColline = $this->superviseursParColline($collinesVisibles);
 
         $classeur = new \PhpOffice\PhpSpreadsheet\Spreadsheet;
 
-        // --- Feuille 1 : données brutes complètes ---
-        $feuilleDonnees = $classeur->getActiveSheet();
-        $feuilleDonnees->setTitle('Données géolocalisation');
+        // ───────── Feuille 1 : données brutes ─────────
+        $f1 = $classeur->getActiveSheet();
+        $f1->setTitle('Données géolocalisation');
+        $f1->fromArray([
+            'Code ménage', 'Caféiculteurs', 'Type de caféiculteur', 'CNI', 'Téléphone',
+            'Province', 'Commune', 'Zone', 'Colline', 'ID enquêteur', 'Nom enquêteur',
+            'ID superviseur', 'Nom superviseur', 'Latitude', 'Longitude', 'Altitude',
+            'Superficie (ha)', 'Géométrie', 'Coordonnées polygone (JSON)',
+            'Mode positionnement', 'Mode acquisition', 'Nombre de pieds', 'État du verger',
+            'Type', 'Type de parcelle', 'Année mise en place', 'Pièce justificative',
+            'Notes', 'Date de géolocalisation',
+        ], null, 'A1');
 
-        $entetes = [
-            'Code ménage',
-            'Caféiculteurs',
-            'Type de caféiculteur',
-            'CNI',
-            'Téléphone',
-            'Province',
-            'Commune',
-            'Zone',
-            'Colline',
-            'ID enquêteur',
-            'Nom enquêteur',
-            'ID superviseur',
-            'Nom superviseur',
-            'Latitude',
-            'Longitude',
-            'Altitude',
-            'Superficie (ha)',
-            'Géométrie',
-            'Coordonnées polygone (JSON)',
-            'Mode positionnement',
-            'Mode acquisition',
-            'Nombre de pieds',
-            'État du verger',
-            'Type',
-            'Type de parcelle',
-            'Année mise en place',
-            'Pièce justificative',
-            'Notes',
-            'Date de géolocalisation',
-        ];
-        $feuilleDonnees->fromArray($entetes, null, 'A1');
+        $sqlDonnees = $cte . <<<SQL
 
-        $ligne = 2;
-        foreach ($parcelles as $parcelle) {
-            $menage = $parcelle->menage;
-            $polygone = $parcelle->polygone;
-            $estPolygone = is_array($polygone) && count($polygone) >= 3;
-            $superficieHa = $this->superficieHectares($polygone);
-            $superviseur = $superviseursParColline[$menage->colline_id] ?? ['id' => null, 'name' => 'Non affecté'];
+SELECT m.code_menage,
+       trim(COALESCE(m.prenom_chef_menage,'') || ' ' || COALESCE(m.nom_chef_menage,'')) AS cafeiculteur,
+       m.type_menage, m.cni, m.telephone,
+       pr.nom AS province, cm.nom AS commune, z.nom AS zone, c.nom AS colline,
+       COALESCE(p.enqueteur_id, m.enqueteur_id) AS enqueteur_id,
+       COALESCE(ep.name, em.name, 'Non affecté') AS enqueteur_nom,
+       NULL::bigint AS superviseur_id, NULL::text AS superviseur_nom,
+       CASE WHEN sp.parcelle_id IS NULL THEN p.latitude  END AS latitude,
+       CASE WHEN sp.parcelle_id IS NULL THEN p.longitude END AS longitude,
+       COALESCE(
+         (SELECT avg((v->>'altitude')::float8)
+            FROM jsonb_array_elements(p.poly) v
+           WHERE v->>'altitude' IS NOT NULL),
+         p.altitude) AS altitude,
+       sp.ha AS superficie_ha,
+       CASE WHEN sp.parcelle_id IS NULL THEN 'Point'
+            ELSE 'Polygone (' || jsonb_array_length(p.poly) || ' sommets)' END AS geometrie,
+       CASE WHEN sp.parcelle_id IS NULL THEN NULL ELSE (
+           SELECT '[' || string_agg(
+               '{"latitude":'  || (v->>'latitude')::float8::text ||
+               ',"longitude":' || (v->>'longitude')::float8::text ||
+               ',"altitude":'  || COALESCE((v->>'altitude')::float8::text, 'null') || '}',
+               ',' ORDER BY ord) || ']'
+           FROM jsonb_array_elements(p.poly) WITH ORDINALITY AS t(v, ord)
+       ) END AS polygone_json,
+       p.mode_positionnement, p.mode_acquisition, p.nombre_pieds, p.etat_verger,
+       p.type, p.type_parcelle, p.annee_mise_en_place, p.piece_justificative, p.notes,
+       to_char(p.created_at, 'DD/MM/YYYY') AS date_geoloc,
+       m.colline_id AS colline_id_technique
+FROM parcelles_f p
+JOIN menages m         ON m.id = p.menage_id
+LEFT JOIN collines c   ON c.id = m.colline_id
+LEFT JOIN zones z      ON z.id = c.zone_id
+LEFT JOIN communes cm  ON cm.id = z.commune_id
+LEFT JOIN provinces pr ON pr.id = cm.province_id
+LEFT JOIN users ep     ON ep.id = p.enqueteur_id
+LEFT JOIN users em     ON em.id = m.enqueteur_id
+LEFT JOIN superficies sp ON sp.parcelle_id = p.id
+ORDER BY pr.nom, cm.nom, z.nom, c.nom, m.code_menage
+SQL;
 
-            $feuilleDonnees->fromArray([
-                $menage->code_menage,
-                trim($menage->prenom_chef_menage . ' ' . $menage->nom_chef_menage),
-                $menage->type_menage,
-                $menage->cni,
-                $menage->telephone,
-                $menage->colline?->zone?->commune?->province?->nom,
-                $menage->colline?->zone?->commune?->nom,
-                $menage->colline?->zone?->nom,
-                $menage->colline?->nom,
-                $parcelle->enqueteur_id ?? $menage->enqueteur_id,
-                $parcelle->enqueteur?->name ?? $menage->enqueteur?->name ?? 'Non affecté',
-                $superviseur['id'],
-                $superviseur['name'],
-                $estPolygone ? null : ((float) $parcelle->latitude),
-                $estPolygone ? null : ((float) $parcelle->longitude),
-                $this->altitudeParcelle($parcelle),
-                $superficieHa,
-                $estPolygone ? ('Polygone (' . count($polygone) . ' sommets)') : 'Point',
-                $estPolygone ? json_encode(array_map(fn($s) => [
-                    'latitude' => (float) $s['latitude'],
-                    'longitude' => (float) $s['longitude'],
-                    'altitude' => isset($s['altitude']) && $s['altitude'] !== null ? (float) $s['altitude'] : null,
-                ], $polygone), JSON_UNESCAPED_UNICODE) : null,
-                $parcelle->mode_positionnement,
-                $parcelle->mode_acquisition,
-                $parcelle->nombre_pieds,
-                $parcelle->etat_verger,
-                $parcelle->type,
-                $parcelle->type_parcelle,
-                $parcelle->annee_mise_en_place,
-                $parcelle->piece_justificative,
-                $parcelle->notes,
-                $parcelle->created_at->format('d/m/Y'),
-            ], null, "A{$ligne}");
-            $ligne++;
-        }
+        $derniere = $this->remplirFeuille($f1, $sqlDonnees, function (array $v) use ($superviseursParColline) {
+            $collineId = array_pop($v); // colonne technique
+            $sup = $superviseursParColline[$collineId] ?? ['id' => null, 'name' => 'Non affecté'];
+            $v[11] = $sup['id'];
+            $v[12] = $sup['name'];
 
-        $derniereLigne = $ligne - 1;
-        $feuilleDonnees->getStyle('A1:AC1')->applyFromArray([
+            return $v;
+        }) - 1;
+
+        $f1->getStyle('A1:AC1')->applyFromArray([
             'font' => ['bold' => true, 'color' => ['rgb' => 'FFFFFF']],
             'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => 'CE1126']],
         ]);
-        if ($derniereLigne >= 1) {
-            $feuilleDonnees->setAutoFilter("A1:AC{$derniereLigne}");
-        }
-        $feuilleDonnees->freezePane('A2');
-        foreach (range('A', 'Z') as $colonne) {
-            $feuilleDonnees->getColumnDimension($colonne)->setAutoSize(true);
-        }
-        foreach (['AA', 'AB', 'AC'] as $colonne) {
-            $feuilleDonnees->getColumnDimension($colonne)->setAutoSize(true);
+        $f1->setAutoFilter('A1:AC' . max(1, $derniere));
+        $f1->freezePane('A2');
+        foreach (array_merge(range('A', 'Z'), ['AA', 'AB', 'AC']) as $col) {
+            $f1->getColumnDimension($col)->setAutoSize(true);
         }
 
-        // --- Feuille 2 : synthèse par province ---
-        $feuilleSynthese = $classeur->createSheet();
-        $feuilleSynthese->setTitle('Synthèse par province');
-        $feuilleSynthese->fromArray(['Province', 'Nombre de parcelles', 'Nombre de Caféiculteurs', 'Total pieds de café', 'Superficie totale (ha)'], null, 'A1');
+        // ───────── Feuille 2 : synthèse par province ─────────
+        $f2 = $classeur->createSheet();
+        $f2->setTitle('Synthèse par province');
+        $f2->fromArray(['Province', 'Nombre de parcelles', 'Nombre de Caféiculteurs',
+            'Total pieds de café', 'Superficie totale (ha)'], null, 'A1');
 
-        $parProvince = $parcelles->groupBy(fn($p) => $p->menage->colline?->zone?->commune?->province?->nom ?? 'Non renseigné');
-        $ligne = 2;
-        foreach ($parProvince as $province => $groupe) {
-            $feuilleSynthese->fromArray([
-                $province,
-                $groupe->count(),
-                $groupe->pluck('menage_id')->unique()->count(),
-                $groupe->sum('nombre_pieds'),
-                round($groupe->sum(fn($p) => $this->superficieHectares($p->polygone) ?? 0), 2),
-            ], null, "A{$ligne}");
-            $ligne++;
-        }
-        $feuilleSynthese->getStyle('A1:E1')->applyFromArray([
+        $sqlProvince = $cte . <<<SQL
+
+SELECT COALESCE(pr.nom, 'Non renseigné') AS province,
+       count(*) AS nb_parcelles,
+       count(DISTINCT p.menage_id) AS nb_cafeiculteurs,
+       COALESCE(sum(p.nombre_pieds), 0) AS pieds,
+       round(COALESCE(sum(sp.ha), 0)::numeric, 2) AS superficie
+FROM parcelles_f p
+JOIN menages m         ON m.id = p.menage_id
+LEFT JOIN collines c   ON c.id = m.colline_id
+LEFT JOIN zones z      ON z.id = c.zone_id
+LEFT JOIN communes cm  ON cm.id = z.commune_id
+LEFT JOIN provinces pr ON pr.id = cm.province_id
+LEFT JOIN superficies sp ON sp.parcelle_id = p.id
+GROUP BY 1
+ORDER BY 1
+SQL;
+        $this->remplirFeuille($f2, $sqlProvince);
+
+        $f2->getStyle('A1:E1')->applyFromArray([
             'font' => ['bold' => true, 'color' => ['rgb' => 'FFFFFF']],
             'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => '1EB53A']],
         ]);
-        foreach (range('A', 'E') as $colonne) {
-            $feuilleSynthese->getColumnDimension($colonne)->setAutoSize(true);
+        foreach (range('A', 'E') as $col) {
+            $f2->getColumnDimension($col)->setAutoSize(true);
         }
 
-        // --- Feuille 3 : synthèse par territoire et enquêteur ---
-        //
-        // Deux responsabilités distinctes :
-        // 1. Recensement : menages.enqueteur_id, avec fallback vers
-        //    l'unique enquêteur affecté à la colline.
-        // 2. Géolocalisation : exclusivement parcelles.enqueteur_id.
-        //    On ne réattribue JAMAIS une parcelle à l'enquêteur du ménage
-        //    ni à l'enquêteur affecté à la colline.
-        $feuilleEnqueteurs = $classeur->createSheet();
-        $feuilleEnqueteurs->setTitle('Synthèse par enquêteur');
-        $feuilleEnqueteurs->fromArray([
-            'Province(s) affectée(s)',
-            'Commune(s) affectée(s)',
-            'Zone(s) affectée(s)',
-            'Colline(s) affectée(s)',
-            'Nom et prénom de l’enquêteur',
-            'Caféiculteurs pré-enregistrés',
-            'Nouveaux caféiculteurs',
-            'Total caféiculteurs recensés',
-            'Parcelles réellement géolocalisées',
-            'Enquêteur ID',
-            'Nom(s) superviseur(s)',
-            "Jours d'activité géolocalisation",
-            'Moyenne parcelles / jour',
-            'Total pieds de café',
-            'Superficie totale (ha)',
+        // ───────── Feuille 3 : synthèse par enquêteur ─────────
+        $f3 = $classeur->createSheet();
+        $f3->setTitle('Synthèse par enquêteur');
+        $f3->fromArray([
+            'Province(s) affectée(s)', 'Commune(s) affectée(s)', 'Zone(s) affectée(s)',
+            'Colline(s) affectée(s)', 'Nom et prénom de l’enquêteur',
+            'Caféiculteurs pré-enregistrés', 'Nouveaux caféiculteurs',
+            'Total caféiculteurs recensés', 'Parcelles réellement géolocalisées',
+            'Enquêteur ID', 'Nom(s) superviseur(s)', "Jours d'activité géolocalisation",
+            'Moyenne parcelles / jour', 'Total pieds de café', 'Superficie totale (ha)',
+            'Actif', 'Affectation confirmée',
         ], null, 'A1');
 
-        $filtresSynthese = $request->only([
-            'province_id',
-            'commune_id',
-            'zone_id',
-            'colline_id',
-            'enqueteur_id',
-            'date_debut',
-            'date_fin',
-            'menage',
-        ]);
+        // Mettre à true pour ne lister que les enquêteurs à affectation confirmée
+        // (comportement de l'ancienne version PHP).
+        $seulementConfirmes = false;
 
-        /*
-         * PARTIE A — RECENSEMENT DES MÉNAGES
-         *
-         * L'enquêteur du recensement est :
-         * - menages.enqueteur_id lorsqu'il est renseigné ;
-         * - sinon l'unique enquêteur affecté à la colline, uniquement
-         *   lorsqu'une seule affectation existe.
-         */
-        $utilisateurConnecte = $request->user();
-        $collinesVisiblesRapport = $this->collinesIdsVisiblesPour($utilisateurConnecte);
-        $enqueteursVisiblesRapport = $this->enqueteurIdsVisiblesPour($utilisateurConnecte, $collinesVisiblesRapport);
-
-        $affectationsUniquesParColline = $this->enqueteurUniqueParCollineQuery();
-        $enqueteurRecensementEffectif = 'COALESCE(menages.enqueteur_id, affectations_uniques.enqueteur_id)';
-
-        $syntheseMenages = Menage::query()
-            ->join('collines', 'menages.colline_id', '=', 'collines.id')
-            ->join('zones', 'collines.zone_id', '=', 'zones.id')
-            ->join('communes', 'zones.commune_id', '=', 'communes.id')
-            ->join('provinces', 'communes.province_id', '=', 'provinces.id')
-            ->leftJoinSub(
-                $affectationsUniquesParColline,
-                'affectations_uniques',
-                fn ($join) => $join->on('affectations_uniques.colline_id', '=', 'menages.colline_id')
-            )
-            ->leftJoin('users as synthese_enqueteurs', function ($join) use ($enqueteurRecensementEffectif): void {
-                $join->on('synthese_enqueteurs.id', '=', DB::raw($enqueteurRecensementEffectif));
-            })
-            ->select([
-                'menages.colline_id',
-                'provinces.nom as province',
-                'communes.nom as commune',
-                'zones.nom as zone',
-                'collines.nom as colline',
-                'synthese_enqueteurs.name as nom_enqueteur',
-            ])
-            ->selectRaw("{$enqueteurRecensementEffectif} as enqueteur_id")
-            ->selectRaw("COUNT(DISTINCT CASE WHEN menages.source = 'pre_enregistre' THEN menages.id END) as pre_enregistres")
-            ->selectRaw("COUNT(DISTINCT CASE WHEN menages.source = 'terrain' THEN menages.id END) as nouveaux")
-            ->selectRaw('COUNT(DISTINCT menages.id) as total_menages')
-            ->when($collinesVisiblesRapport !== null, function ($query) use ($collinesVisiblesRapport): void {
-                if (empty($collinesVisiblesRapport)) {
-                    $query->whereRaw('1 = 0');
-                } else {
-                    $query->whereIn('menages.colline_id', $collinesVisiblesRapport);
-                }
-            })
-            ->when($enqueteursVisiblesRapport !== null, function ($query) use ($enqueteursVisiblesRapport, $enqueteurRecensementEffectif): void {
-                if (empty($enqueteursVisiblesRapport)) {
-                    $query->whereRaw('1 = 0');
-                } else {
-                    $query->whereIn(DB::raw($enqueteurRecensementEffectif), $enqueteursVisiblesRapport);
-                }
-            })
-            ->when($filtresSynthese['province_id'] ?? null, fn ($query, $id) => $query->where('provinces.id', $id))
-            ->when($filtresSynthese['commune_id'] ?? null, fn ($query, $id) => $query->where('communes.id', $id))
-            ->when($filtresSynthese['zone_id'] ?? null, fn ($query, $id) => $query->where('zones.id', $id))
-            ->when($filtresSynthese['colline_id'] ?? null, fn ($query, $id) => $query->where('collines.id', $id))
-            ->when($filtresSynthese['enqueteur_id'] ?? null, fn ($query, $id) => $query->whereRaw("{$enqueteurRecensementEffectif} = ?", [$id]))
-            ->when($filtresSynthese['date_debut'] ?? null, fn ($query, $date) => $query->whereDate('menages.created_at', '>=', $date))
-            ->when($filtresSynthese['date_fin'] ?? null, fn ($query, $date) => $query->whereDate('menages.created_at', '<=', $date))
-            ->when($filtresSynthese['menage'] ?? null, function ($query, $terme): void {
-                $terme = '%' . mb_strtolower($terme) . '%';
-                $query->where(function ($recherche) use ($terme): void {
-                    $recherche->whereRaw('LOWER(menages.code_menage) LIKE ?', [$terme])
-                        ->orWhereRaw('LOWER(menages.nom_chef_menage) LIKE ?', [$terme])
-                        ->orWhereRaw('LOWER(menages.prenom_chef_menage) LIKE ?', [$terme]);
-                });
-            })
-            ->groupBy(
-                'menages.colline_id',
-                'provinces.nom',
-                'communes.nom',
-                'zones.nom',
-                'collines.nom',
-                'synthese_enqueteurs.name'
-            )
-            ->groupByRaw($enqueteurRecensementEffectif)
-            ->get();
-
-        $collinesSynthese = $syntheseMenages->pluck('colline_id')
-            ->merge($collineIds)
-            ->unique()
-            ->map(fn ($id) => (int) $id)
-            ->values()
-            ->all();
-
-        $superviseursParColline = $this->superviseursParColline($collinesSynthese);
-
-        $lignesSynthese = [];
-
-        foreach ($syntheseMenages as $stats) {
-            $enqueteurId = (int) ($stats->enqueteur_id ?? 0);
-            $cle = (int) $stats->colline_id . ':' . $enqueteurId;
-
-            $lignesSynthese[$cle] = [
-                'province' => $stats->province,
-                'commune' => $stats->commune,
-                'zone' => $stats->zone,
-                'colline' => $stats->colline,
-                'enqueteur' => $stats->nom_enqueteur ?? 'Non affecté',
-                'pre_enregistres' => (int) $stats->pre_enregistres,
-                'nouveaux' => (int) $stats->nouveaux,
-                'total_menages' => (int) $stats->total_menages,
-                'total_parcelles' => 0,
-                'enqueteur_id' => $enqueteurId ?: null,
-                'superviseur' => $superviseursParColline[$stats->colline_id]['name'] ?? 'Non affecté',
-                'jours_activite' => 0,
-                'moyenne_parcelles' => 0,
-                'total_pieds' => 0,
-                'superficie' => 0,
-            ];
+        $filtreEnq = $f['enqueteur_id'];
+        $condEnq = '';
+        if ($filtreEnq) {
+            $condEnq .= " AND e.id = {$filtreEnq}";
+        }
+        if ($enqueteursVisibles !== null) {
+            $condEnq .= ' AND e.id IN ' . $this->listeSql($enqueteursVisibles);
+        }
+        if ($seulementConfirmes) {
+            $condEnq .= ' AND e.affectation_confirmee_at IS NOT NULL AND e.superviseur_id IS NOT NULL';
+        }
+        // Filtre territorial / dates / ménage : ne garder que les enquêteurs concernés
+        if ($f['province_id'] || $f['commune_id'] || $f['zone_id'] || $f['colline_id']
+            || $f['date_debut'] || $f['date_fin'] || $f['menage']) {
+            $condEnq .= ' AND (e.id IN (SELECT enqueteur_id FROM affectations)'
+                . ' OR e.id IN (SELECT enqueteur_id FROM parcelles_g WHERE enqueteur_id IS NOT NULL)'
+                . ' OR e.id IN (SELECT enq_eff FROM menages_f WHERE enq_eff IS NOT NULL))';
         }
 
-        /*
-         * PARTIE B — GÉOLOCALISATION RÉELLE
-         *
-         * IMPORTANT : la colonne de référence est exclusivement
-         * parcelles.enqueteur_id. Les parcelles sans enquêteur restent
-         * dans une ligne "Non attribué" lorsque le filtre enquêteur
-         * n'est pas utilisé.
-         *
-         * parcellesFiltrees() applique déjà les filtres géographiques,
-         * de dates et de ménage. Son filtre enquêteur accepte aussi les
-         * anciennes affectations de recensement ; on applique donc ici
-         * un second filtre strict pour la statistique de géolocalisation.
-         */
-        $parcellesPourSynthese = $parcelles;
+        // La ligne « Non attribué » n'est montrée qu'au niveau national et sans filtre enquêteur
+        $ligneNonAttribue = ($enqueteursVisibles === null && ! $filtreEnq);
 
-        if (! empty($filtresSynthese['enqueteur_id'])) {
-            $enqueteurFiltre = (int) $filtresSynthese['enqueteur_id'];
+        $sqlEnqueteurs = $cte . <<<SQL
 
-            $parcellesPourSynthese = $parcellesPourSynthese
-                ->filter(fn ($parcelle) => (int) $parcelle->enqueteur_id === $enqueteurFiltre)
-                ->values();
+SELECT * FROM (
+    SELECT COALESCE(t.provinces,'-') AS c1,
+           COALESCE(t.communes,'-') AS c2,
+           COALESCE(t.zones,'-') AS c3,
+           COALESCE(t.collines,'Aucune colline affectée') AS c4,
+           e.name::text AS enqueteur_nom,
+           COALESCE(r.pre_enregistres,0) AS c6,
+           COALESCE(r.nouveaux,0) AS c7,
+           COALESCE(r.total_menages,0) AS c8,
+           COALESCE(g.nb_parcelles,0) AS c9,
+           e.id::bigint AS c10,
+           COALESCE(s.name::text,'Non associé') AS c11,
+           COALESCE(g.jours,0) AS c12,
+           CASE WHEN COALESCE(g.jours,0) > 0 THEN round(g.nb_parcelles::numeric / g.jours, 2) ELSE 0 END AS c13,
+           COALESCE(g.pieds,0) AS c14,
+           round(COALESCE(g.superficie,0)::numeric, 2) AS c15,
+           CASE WHEN e.actif::text IN ('true','t','1') THEN 'Oui' ELSE 'Non' END AS c16,
+           CASE WHEN e.affectation_confirmee_at IS NOT NULL THEN 'Oui' ELSE 'Non' END AS c17,
+           0 AS ordre
+    FROM users e
+    LEFT JOIN territoires t ON t.enqueteur_id = e.id
+    LEFT JOIN users s       ON s.id = e.superviseur_id
+    LEFT JOIN recensement r ON r.enqueteur_id = e.id
+    LEFT JOIN geoloc g      ON g.enqueteur_id = e.id
+    WHERE e.role = 'enqueteur' {$condEnq}
+SQL;
+
+        if ($ligneNonAttribue) {
+            $sqlEnqueteurs .= <<<SQL
+
+    UNION ALL
+    SELECT '-','-','-','-','Non attribué',
+           COALESCE(r.pre_enregistres,0), COALESCE(r.nouveaux,0), COALESCE(r.total_menages,0),
+           COALESCE(g.nb_parcelles,0), NULL::bigint, '-',
+           COALESCE(g.jours,0),
+           CASE WHEN COALESCE(g.jours,0) > 0 THEN round(g.nb_parcelles::numeric / g.jours, 2) ELSE 0 END,
+           COALESCE(g.pieds,0), round(COALESCE(g.superficie,0)::numeric, 2),
+           '-','-', 1
+    FROM (SELECT 1) x
+    LEFT JOIN recensement r ON r.enqueteur_id IS NULL
+    LEFT JOIN geoloc g      ON g.enqueteur_id IS NULL
+SQL;
         }
 
-        $parcellesParTerritoireEtGeolocalisateur = $parcellesPourSynthese->groupBy(
-            fn ($parcelle) => (int) $parcelle->menage->colline_id . ':'
-                . (int) ($parcelle->enqueteur_id ?? 0)
-        );
+        $sqlEnqueteurs .= "\n) z ORDER BY ordre, lower(enqueteur_nom)";
 
-        foreach ($parcellesParTerritoireEtGeolocalisateur as $cle => $groupe) {
-            /** @var \App\Models\Parcelle $premiereParcelle */
-            $premiereParcelle = $groupe->first();
-            $menage = $premiereParcelle->menage;
-            $colline = $menage->colline;
-            $enqueteurId = $premiereParcelle->enqueteur_id
-                ? (int) $premiereParcelle->enqueteur_id
-                : 0;
+        $derniereEnq = max(1, $this->remplirFeuille($f3, $sqlEnqueteurs, function (array $v) {
+            array_pop($v); // retire la colonne technique « ordre »
 
-            // Nom de l'enquêteur qui a réellement géolocalisé les parcelles.
-            // Aucune reprise du nom de l'enquêteur du ménage.
-            $nomGeolocalisateur = $premiereParcelle->enqueteur?->name ?? 'Non attribué';
+            return $v;
+        }) - 1);
 
-            if (! isset($lignesSynthese[$cle])) {
-                $lignesSynthese[$cle] = [
-                    'province' => $colline?->zone?->commune?->province?->nom ?? 'Non renseigné',
-                    'commune' => $colline?->zone?->commune?->nom ?? 'Non renseigné',
-                    'zone' => $colline?->zone?->nom ?? 'Non renseigné',
-                    'colline' => $colline?->nom ?? 'Non renseignée',
-                    'enqueteur' => $nomGeolocalisateur,
-                    'pre_enregistres' => 0,
-                    'nouveaux' => 0,
-                    'total_menages' => 0,
-                    'total_parcelles' => 0,
-                    'enqueteur_id' => $enqueteurId ?: null,
-                    'superviseur' => $superviseursParColline[$menage->colline_id]['name'] ?? 'Non affecté',
-                    'jours_activite' => 0,
-                    'moyenne_parcelles' => 0,
-                    'total_pieds' => 0,
-                    'superficie' => 0,
-                ];
-            }
-
-            // Si le même enquêteur de géolocalisation est affiché,
-            // son nom réel prévaut sur le nom du responsable du recensement.
-            $lignesSynthese[$cle]['enqueteur'] = $nomGeolocalisateur;
-
-            $joursActivite = $groupe->pluck('created_at')
-                ->filter()
-                ->map(fn ($date) => $date->format('Y-m-d'))
-                ->unique()
-                ->count();
-
-            $nombreParcelles = $groupe->count();
-
-            $lignesSynthese[$cle]['total_parcelles'] = $nombreParcelles;
-            $lignesSynthese[$cle]['jours_activite'] = $joursActivite;
-            $lignesSynthese[$cle]['moyenne_parcelles'] = $joursActivite > 0
-                ? round($nombreParcelles / $joursActivite, 2)
-                : 0;
-            $lignesSynthese[$cle]['total_pieds'] = (int) $groupe->sum('nombre_pieds');
-            $lignesSynthese[$cle]['superficie'] = round(
-                $groupe->sum(fn ($parcelle) => $this->superficieHectares($parcelle->polygone) ?? 0),
-                2
-            );
-        }
-
-        /*
-         * REGROUPEMENT FINAL — UNE SEULE LIGNE PAR ENQUÊTEUR.
-         * Toutes les statistiques des différentes collines sont additionnées.
-         * Les affectations territoriales proviennent de colline_user : elles
-         * restent visibles même si une colline n'a encore aucun ménage.
-         */
-        $groupesEnqueteurs = [];
-
-        foreach ($lignesSynthese as $stats) {
-            $id = (int) ($stats['enqueteur_id'] ?? 0);
-            $cle = $id > 0 ? (string) $id : 'non_attribue';
-
-            if (! isset($groupesEnqueteurs[$cle])) {
-                $groupesEnqueteurs[$cle] = [
-                    'enqueteur_id' => $id ?: null,
-                    'enqueteur' => $stats['enqueteur'],
-                    'pre_enregistres' => 0,
-                    'nouveaux' => 0,
-                    'total_menages' => 0,
-                    'total_parcelles' => 0,
-                    'superviseurs' => [],
-                    'total_pieds' => 0,
-                    'superficie' => 0.0,
-                ];
-            }
-
-            $g = &$groupesEnqueteurs[$cle];
-            $g['pre_enregistres'] += (int) $stats['pre_enregistres'];
-            $g['nouveaux'] += (int) $stats['nouveaux'];
-            $g['total_menages'] += (int) $stats['total_menages'];
-            $g['total_parcelles'] += (int) $stats['total_parcelles'];
-            $g['total_pieds'] += (int) $stats['total_pieds'];
-            $g['superficie'] += (float) $stats['superficie'];
-            if (! empty($stats['superviseur']) && $stats['superviseur'] !== 'Non affecté') {
-                $g['superviseurs'][$stats['superviseur']] = $stats['superviseur'];
-            }
-            unset($g);
-        }
-
-        // Charger toutes les collines réellement affectées aux enquêteurs.
-        $affectationsTerritoriales = DB::table('colline_user')
-            ->join('users', 'users.id', '=', 'colline_user.user_id')
-            ->join('collines', 'collines.id', '=', 'colline_user.colline_id')
-            ->join('zones', 'zones.id', '=', 'collines.zone_id')
-            ->join('communes', 'communes.id', '=', 'zones.commune_id')
-            ->join('provinces', 'provinces.id', '=', 'communes.province_id')
-            ->where('users.role', 'enqueteur')
-            // Seuls les enquêteurs dont l'affectation a été confirmée
-            // par un superviseur sont retenus dans cette synthèse.
-            ->whereNotNull('users.affectation_confirmee_at')
-            ->whereNotNull('users.superviseur_id')
-            ->when($enqueteursVisiblesRapport !== null, function ($q) use ($enqueteursVisiblesRapport): void {
-                if (empty($enqueteursVisiblesRapport)) {
-                    $q->whereRaw('1 = 0');
-                } else {
-                    $q->whereIn('users.id', $enqueteursVisiblesRapport);
-                }
-            })
-            ->when($collinesVisiblesRapport !== null, function ($q) use ($collinesVisiblesRapport): void {
-                if (empty($collinesVisiblesRapport)) {
-                    $q->whereRaw('1 = 0');
-                } else {
-                    $q->whereIn('collines.id', $collinesVisiblesRapport);
-                }
-            })
-            ->when($filtresSynthese['enqueteur_id'] ?? null, fn ($q, $id) => $q->where('users.id', $id))
-            ->when($filtresSynthese['province_id'] ?? null, fn ($q, $id) => $q->where('provinces.id', $id))
-            ->when($filtresSynthese['commune_id'] ?? null, fn ($q, $id) => $q->where('communes.id', $id))
-            ->when($filtresSynthese['zone_id'] ?? null, fn ($q, $id) => $q->where('zones.id', $id))
-            ->when($filtresSynthese['colline_id'] ?? null, fn ($q, $id) => $q->where('collines.id', $id))
-            ->orderBy('users.name')
-            ->orderBy('provinces.nom')
-            ->orderBy('communes.nom')
-            ->orderBy('zones.nom')
-            ->orderBy('collines.nom')
-            ->get([
-                'users.id as enqueteur_id',
-                'users.name as enqueteur',
-                'provinces.nom as province',
-                'communes.nom as commune',
-                'zones.id as zone_id',
-                'zones.nom as zone',
-                'collines.id as colline_id',
-                'collines.nom as colline',
-            ]);
-
-        $territoiresParEnqueteur = [];
-        foreach ($affectationsTerritoriales as $affectation) {
-            $id = (int) $affectation->enqueteur_id;
-            $cle = (string) $id;
-            $territoiresParEnqueteur[$cle]['provinces'][$affectation->province] = $affectation->province;
-            $territoiresParEnqueteur[$cle]['communes'][$affectation->commune] = $affectation->commune;
-            $territoiresParEnqueteur[$cle]['zones'][$affectation->zone_id] = $affectation->zone;
-            $territoiresParEnqueteur[$cle]['collines'][$affectation->colline_id] = $affectation->colline;
-
-            if (! isset($groupesEnqueteurs[$cle])) {
-                $groupesEnqueteurs[$cle] = [
-                    'enqueteur_id' => $id,
-                    'enqueteur' => $affectation->enqueteur,
-                    'pre_enregistres' => 0,
-                    'nouveaux' => 0,
-                    'total_menages' => 0,
-                    'total_parcelles' => 0,
-                    'superviseurs' => [],
-                    'total_pieds' => 0,
-                    'superficie' => 0.0,
-                ];
-            }
-        }
-
-        // Les jours sont comptés une seule fois par date et par enquêteur,
-        // même si plusieurs collines ont été visitées le même jour.
-        $joursParEnqueteur = $parcellesPourSynthese
-            ->filter(fn ($p) => $p->enqueteur_id !== null)
-            ->groupBy(fn ($p) => (string) $p->enqueteur_id)
-            ->map(fn ($g) => $g->pluck('created_at')->filter()
-                ->map(fn ($date) => $date->format('Y-m-d'))->unique()->count());
-
-        // Inclure les enquêteurs ayant géolocalisé sans avoir de ménage recensé
-        // attribué, sans transférer ces parcelles à l'enquêteur du ménage.
-        foreach ($parcellesPourSynthese->whereNotNull('enqueteur_id')->groupBy('enqueteur_id') as $id => $groupe) {
-            $cle = (string) $id;
-            if (! isset($groupesEnqueteurs[$cle])) {
-                $premiere = $groupe->first();
-                $groupesEnqueteurs[$cle] = [
-                    'enqueteur_id' => (int) $id,
-                    'enqueteur' => $premiere->enqueteur?->name ?? 'Enquêteur',
-                    'pre_enregistres' => 0,
-                    'nouveaux' => 0,
-                    'total_menages' => 0,
-                    'total_parcelles' => 0,
-                    'superviseurs' => [],
-                    'total_pieds' => 0,
-                    'superficie' => 0.0,
-                ];
-            }
-        }
-
-        // Les nombres de géolocalisation sont calculés exclusivement avec
-        // parcelles.enqueteur_id et remplacent les éventuelles valeurs
-        // intermédiaires pour garantir un total exact par géolocalisateur.
-        foreach ($parcellesPourSynthese->groupBy(fn ($p) => $p->enqueteur_id
-            ? (string) $p->enqueteur_id : 'non_attribue') as $cle => $groupe) {
-            if (! isset($groupesEnqueteurs[$cle])) {
-                $premiere = $groupe->first();
-                $id = $premiere->enqueteur_id ? (int) $premiere->enqueteur_id : null;
-                $groupesEnqueteurs[$cle] = [
-                    'enqueteur_id' => $id,
-                    'enqueteur' => $premiere->enqueteur?->name ?? 'Non attribué',
-                    'pre_enregistres' => 0,
-                    'nouveaux' => 0,
-                    'total_menages' => 0,
-                    'total_parcelles' => 0,
-                    'superviseurs' => [],
-                    'total_pieds' => 0,
-                    'superficie' => 0.0,
-                ];
-            }
-            $groupesEnqueteurs[$cle]['total_parcelles'] = $groupe->count();
-            $groupesEnqueteurs[$cle]['total_pieds'] = (int) $groupe->sum('nombre_pieds');
-            $groupesEnqueteurs[$cle]['superficie'] = round(
-                $groupe->sum(fn ($p) => $this->superficieHectares($p->polygone) ?? 0), 2
-            );
-            if ($groupesEnqueteurs[$cle]['enqueteur'] === 'Non affecté') {
-                $groupesEnqueteurs[$cle]['enqueteur'] = 'Non attribué';
-            }
-        }
-
-        // La synthèse ne conserve que les enquêteurs effectivement affectés
-        // à au moins une colline ET dont l'affectation a été confirmée.
-        // Le filtre est basé sur users.affectation_confirmee_at et le pivot
-        // colline_user, conformément au workflow de UserController.
-        $idsEnqueteursConfirmes = array_fill_keys(array_keys($territoiresParEnqueteur), true);
-        $groupesEnqueteurs = array_intersect_key($groupesEnqueteurs, $idsEnqueteursConfirmes);
-        uasort(
-            $groupesEnqueteurs,
-            fn (array $a, array $b): int => strcasecmp($a['enqueteur'], $b['enqueteur'])
-        );
-
-        // Le superviseur affiché est le responsable directement associé dans
-        // users.superviseur_id. On ne l'affiche que pour une affectation confirmée.
-        // UserController valide la couverture territoriale du superviseur lors
-        // de l'association et de la confirmation de l'enquêteur.
-        $idsEnqueteurs = collect($groupesEnqueteurs)
-            ->pluck('enqueteur_id')
-            ->filter()
-            ->map(fn ($id) => (int) $id)
-            ->unique()
-            ->values();
-
-        $superviseursParEnqueteur = DB::table('users as enqueteurs')
-            ->join('users as superviseurs', 'superviseurs.id', '=', 'enqueteurs.superviseur_id')
-            ->whereIn('enqueteurs.id', $idsEnqueteurs)
-            ->whereNotNull('enqueteurs.affectation_confirmee_at')
-            ->get([
-                'enqueteurs.id as enqueteur_id',
-                'enqueteurs.superviseur_id',
-                'enqueteurs.affectation_confirmee_at',
-                'superviseurs.name as nom_superviseur',
-                'superviseurs.role as role_superviseur',
-            ])
-            ->keyBy('enqueteur_id');
-
-        $ligne = 2;
-        foreach ($groupesEnqueteurs as $cle => $stats) {
-            $territoire = $territoiresParEnqueteur[$cle] ?? [];
-            $zonesAffectees = array_values($territoire['zones'] ?? []);
-            $collinesAffectees = array_values($territoire['collines'] ?? []);
-            $superviseurLie = $superviseursParEnqueteur->get((int) ($stats['enqueteur_id'] ?? 0));
-
-            $jours = (int) ($joursParEnqueteur[$cle] ?? 0);
-            $moyenne = $jours > 0 ? round($stats['total_parcelles'] / $jours, 2) : 0;
-            $feuilleEnqueteurs->fromArray([
-                implode(', ', array_values($territoire['provinces'] ?? [])) ?: '-',
-                implode(', ', array_values($territoire['communes'] ?? [])) ?: '-',
-                implode(', ', $zonesAffectees) ?: '-',
-                implode(', ', $collinesAffectees) ?: 'Aucune colline affectée',
-                $stats['enqueteur'],
-                $stats['pre_enregistres'],
-                $stats['nouveaux'],
-                $stats['total_menages'],
-                $stats['total_parcelles'],
-                $stats['enqueteur_id'] ?? '-',
-                $superviseurLie?->nom_superviseur ?? 'Non associé / non confirmé',
-                $jours,
-                $moyenne,
-                $stats['total_pieds'],
-                round($stats['superficie'], 2),
-            ], null, "A{$ligne}");
-            $ligne++;
-        }
-
-        $derniereLigneEnqueteurs = max(1, $ligne - 1);
-
-        $feuilleEnqueteurs->getStyle('A1:O1')->applyFromArray([
+        $f3->getStyle('A1:Q1')->applyFromArray([
             'font' => ['bold' => true, 'color' => ['rgb' => 'FFFFFF'], 'size' => 11],
-            'fill' => [
-                'fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID,
-                'startColor' => ['rgb' => '14532D'],
-            ],
+            'fill' => ['fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID, 'startColor' => ['rgb' => '14532D']],
             'alignment' => [
                 'horizontal' => \PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_CENTER,
                 'vertical' => \PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER,
                 'wrapText' => true,
             ],
         ]);
-        $feuilleEnqueteurs->getStyle("A1:O{$derniereLigneEnqueteurs}")
-            ->getAlignment()->setVertical(\PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER);
-        $feuilleEnqueteurs->getStyle("A2:D{$derniereLigneEnqueteurs}")->getAlignment()->setWrapText(true);
-        $feuilleEnqueteurs->getStyle("K2:K{$derniereLigneEnqueteurs}")->getAlignment()->setWrapText(true);
-        $feuilleEnqueteurs->getRowDimension(1)->setRowHeight(42);
-        $feuilleEnqueteurs->freezePane('A2');
-        $feuilleEnqueteurs->setAutoFilter("A1:O{$derniereLigneEnqueteurs}");
-
-        if ($derniereLigneEnqueteurs > 1) {
-            $feuilleEnqueteurs->getStyle("A2:O{$derniereLigneEnqueteurs}")->applyFromArray([
-                'borders' => [
-                    'bottom' => [
-                        'borderStyle' => \PhpOffice\PhpSpreadsheet\Style\Border::BORDER_HAIR,
-                        'color' => ['rgb' => 'D1D5DB'],
-                    ],
-                ],
-            ]);
-            $feuilleEnqueteurs->getStyle("F2:J{$derniereLigneEnqueteurs}")
-                ->getAlignment()->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_RIGHT);
-            $feuilleEnqueteurs->getStyle("L2:O{$derniereLigneEnqueteurs}")
-                ->getAlignment()->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_RIGHT);
-            $feuilleEnqueteurs->getStyle("F2:J{$derniereLigneEnqueteurs}")
-                ->getNumberFormat()->setFormatCode('#,##0');
-            $feuilleEnqueteurs->getStyle("L2:L{$derniereLigneEnqueteurs}")
-                ->getNumberFormat()->setFormatCode('#,##0');
-            $feuilleEnqueteurs->getStyle("M2:M{$derniereLigneEnqueteurs}")
-                ->getNumberFormat()->setFormatCode('#,##0.00');
-            $feuilleEnqueteurs->getStyle("N2:N{$derniereLigneEnqueteurs}")
-                ->getNumberFormat()->setFormatCode('#,##0');
-            $feuilleEnqueteurs->getStyle("O2:O{$derniereLigneEnqueteurs}")
-                ->getNumberFormat()->setFormatCode('#,##0.00');
+        $f3->getRowDimension(1)->setRowHeight(42);
+        $f3->freezePane('A2');
+        $f3->setAutoFilter("A1:Q{$derniereEnq}");
+        $f3->getStyle("A2:D{$derniereEnq}")->getAlignment()->setWrapText(true);
+        $f3->getStyle("K2:K{$derniereEnq}")->getAlignment()->setWrapText(true);
+        $f3->getStyle("A2:Q{$derniereEnq}")->getAlignment()
+            ->setVertical(\PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER);
+        $f3->getStyle("F2:J{$derniereEnq}")->getNumberFormat()->setFormatCode('#,##0');
+        $f3->getStyle("L2:L{$derniereEnq}")->getNumberFormat()->setFormatCode('#,##0');
+        $f3->getStyle("M2:M{$derniereEnq}")->getNumberFormat()->setFormatCode('#,##0.00');
+        $f3->getStyle("N2:N{$derniereEnq}")->getNumberFormat()->setFormatCode('#,##0');
+        $f3->getStyle("O2:O{$derniereEnq}")->getNumberFormat()->setFormatCode('#,##0.00');
+        foreach (range('A', 'Q') as $col) {
+            $f3->getColumnDimension($col)->setAutoSize(true);
         }
-
-        foreach (range('A', 'O') as $colonne) {
-            $feuilleEnqueteurs->getColumnDimension($colonne)->setAutoSize(true);
-        }
-        $feuilleEnqueteurs->getColumnDimension('A')->setWidth(24);
-        $feuilleEnqueteurs->getColumnDimension('B')->setWidth(24);
-        $feuilleEnqueteurs->getColumnDimension('C')->setWidth(28);
-        $feuilleEnqueteurs->getColumnDimension('D')->setWidth(55);
-        $feuilleEnqueteurs->getColumnDimension('K')->setWidth(30);
-        for ($numeroLigne = 2; $numeroLigne <= $derniereLigneEnqueteurs; $numeroLigne++) {
-            $feuilleEnqueteurs->getRowDimension($numeroLigne)->setRowHeight(45);
+        foreach (['A' => 24, 'B' => 24, 'C' => 28, 'D' => 55, 'K' => 30] as $col => $largeur) {
+            $f3->getColumnDimension($col)->setWidth($largeur);
         }
 
         $classeur->setActiveSheetIndex(0);
 
-        $nomFichier = 'donnees_globales_' . now()->format('Y-m-d_His') . '.xlsx';
-
         return response()->streamDownload(function () use ($classeur) {
             (new \PhpOffice\PhpSpreadsheet\Writer\Xlsx($classeur))->save('php://output');
-        }, $nomFichier, [
+        }, 'donnees_globales_' . now()->format('Y-m-d_His') . '.xlsx', [
             'Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         ]);
+    }
+
+    /** Filtres normalisés (entiers castés, dates validées) : sûrs à inliner dans le SQL. */
+    private function filtresSql(Request $request): array
+    {
+        $f = $request->only(['province_id', 'commune_id', 'zone_id', 'colline_id', 'enqueteur_id', 'date_debut', 'date_fin', 'menage']);
+        $int = fn ($k) => isset($f[$k]) && $f[$k] !== '' ? (int) $f[$k] : null;
+        $date = function ($k) use ($f) {
+            try {
+                return ! empty($f[$k]) ? \Illuminate\Support\Carbon::parse($f[$k])->toDateString() : null;
+            } catch (\Throwable) {
+                return null;
+            }
+        };
+
+        return [
+            'province_id' => $int('province_id'),
+            'commune_id' => $int('commune_id'),
+            'zone_id' => $int('zone_id'),
+            'colline_id' => $int('colline_id'),
+            'enqueteur_id' => $int('enqueteur_id'),
+            'date_debut' => $date('date_debut'),
+            'date_fin' => $date('date_fin'),
+            'menage' => ! empty($f['menage'])
+                ? DB::getPdo()->quote('%' . mb_strtolower($f['menage']) . '%') : null,
+        ];
+    }
+
+    private function listeSql(array $ids): string
+    {
+        $ids = array_map('intval', $ids);
+
+        return $ids ? '(' . implode(',', $ids) . ')' : '(NULL)';
+    }
+
+    /**
+     * Exécute la requête et écrit les lignes dans la feuille ; retourne la
+     * prochaine ligne libre. Lecture en FETCH_NUM : les noms de colonnes
+     * dupliqués ne posent donc aucun problème.
+     */
+    private function remplirFeuille(\PhpOffice\PhpSpreadsheet\Worksheet\Worksheet $feuille, string $sql, ?callable $transformer = null, int $ligne = 2): int
+    {
+        $stmt = DB::connection()->getPdo()->query($sql);
+
+        while (($row = $stmt->fetch(\PDO::FETCH_NUM)) !== false) {
+            if ($transformer) {
+                $row = $transformer($row);
+            }
+            $feuille->fromArray($row, null, "A{$ligne}");
+            $ligne++;
+        }
+        $stmt->closeCursor();
+
+        return $ligne;
+    }
+
+    /**
+     * CTE communes aux 3 feuilles : filtres de l'écran + périmètre du compte.
+     * Le polygone est normalisé (colonne `poly`), y compris s'il est stocké
+     * en double encodage (chaîne JSON contenant le tableau JSON).
+     * Se termine par une CTE ; le SELECT final est ajouté à la suite.
+     */
+    private function ctesGlobales(Request $request, ?array $collinesVisibles, ?array $enqueteursVisibles): string
+    {
+        $f = $this->filtresSql($request);
+
+        // Territoire (filtres + périmètre du compte)
+        $geo = '';
+        if ($f['province_id']) $geo .= " AND cm.province_id = {$f['province_id']}";
+        if ($f['commune_id'])  $geo .= " AND z.commune_id = {$f['commune_id']}";
+        if ($f['zone_id'])     $geo .= " AND c.zone_id = {$f['zone_id']}";
+        if ($f['colline_id'])  $geo .= " AND c.id = {$f['colline_id']}";
+        if ($collinesVisibles !== null) $geo .= ' AND c.id IN ' . $this->listeSql($collinesVisibles);
+
+        $filtreColline = $geo !== '' ? ' AND m.colline_id IN (SELECT id FROM collines_ok)' : '';
+        $enqEff = 'COALESCE(m.enqueteur_id, cu.enqueteur_id)';
+
+        // Parcelles (feuilles 1 et 2) : même logique que parcellesFiltrees()
+        $condP = '';
+        if ($f['date_debut']) $condP .= " AND p.created_at::date >= '{$f['date_debut']}'";
+        if ($f['date_fin'])   $condP .= " AND p.created_at::date <= '{$f['date_fin']}'";
+        if ($f['menage'])     $condP .= " AND (lower(m.code_menage) LIKE {$f['menage']} OR lower(m.nom_chef_menage) LIKE {$f['menage']} OR lower(m.prenom_chef_menage) LIKE {$f['menage']})";
+        if ($f['enqueteur_id']) {
+            $e = $f['enqueteur_id'];
+            $condP .= " AND (p.enqueteur_id = {$e} OR (p.enqueteur_id IS NULL AND (m.enqueteur_id = {$e}"
+                . " OR (m.enqueteur_id IS NULL AND m.colline_id IN (SELECT colline_id FROM col_unique WHERE enqueteur_id = {$e})))))";
+        }
+        if ($enqueteursVisibles !== null) $condP .= ' AND p.enqueteur_id IN ' . $this->listeSql($enqueteursVisibles);
+
+        // Géolocalisation (feuille 3) : strictement parcelles.enqueteur_id
+        $condGeoStrict = $f['enqueteur_id'] ? "WHERE p.enqueteur_id = {$f['enqueteur_id']}" : '';
+
+        // Ménages (recensement)
+        $condM = '';
+        if ($f['date_debut']) $condM .= " AND m.created_at::date >= '{$f['date_debut']}'";
+        if ($f['date_fin'])   $condM .= " AND m.created_at::date <= '{$f['date_fin']}'";
+        if ($f['menage'])     $condM .= " AND (lower(m.code_menage) LIKE {$f['menage']} OR lower(m.nom_chef_menage) LIKE {$f['menage']} OR lower(m.prenom_chef_menage) LIKE {$f['menage']})";
+        if ($f['enqueteur_id']) $condM .= " AND {$enqEff} = {$f['enqueteur_id']}";
+        if ($enqueteursVisibles !== null) $condM .= " AND {$enqEff} IN " . $this->listeSql($enqueteursVisibles);
+
+        $condAff = $f['enqueteur_id'] ? " AND cu.user_id = {$f['enqueteur_id']}" : '';
+
+        return <<<SQL
+WITH collines_ok AS (
+    SELECT c.id FROM collines c
+    JOIN zones z     ON z.id = c.zone_id
+    JOIN communes cm ON cm.id = z.commune_id
+    WHERE TRUE {$geo}
+),
+col_unique AS (
+    SELECT cu.colline_id, MIN(u.id) AS enqueteur_id
+    FROM colline_user cu
+    JOIN users u ON u.id = cu.user_id AND u.role = 'enqueteur'
+    GROUP BY cu.colline_id
+    HAVING COUNT(DISTINCT u.id) = 1
+),
+parcelles_f AS (
+    SELECT p.*,
+           CASE jsonb_typeof(p.polygone::jsonb)
+                WHEN 'string' THEN (p.polygone::jsonb #>> '{}')::jsonb
+                WHEN 'array'  THEN p.polygone::jsonb
+           END AS poly
+    FROM parcelles p
+    JOIN menages m ON m.id = p.menage_id
+    WHERE ((p.latitude IS NOT NULL AND p.longitude IS NOT NULL) OR p.polygone IS NOT NULL)
+      {$filtreColline}
+      {$condP}
+),
+sommets AS (
+    SELECT p.id AS parcelle_id, s.ord,
+           (s.v->>'latitude')::float8  AS lat,
+           (s.v->>'longitude')::float8 AS lng
+    FROM parcelles_f p
+    CROSS JOIN LATERAL jsonb_array_elements(p.poly) WITH ORDINALITY AS s(v, ord)
+    WHERE p.poly IS NOT NULL
+),
+fermes AS (
+    SELECT parcelle_id, lat, lng,
+           COALESCE(lead(lat) OVER w, first_value(lat) OVER w) AS lat_suiv,
+           COALESCE(lead(lng) OVER w, first_value(lng) OVER w) AS lng_suiv
+    FROM sommets
+    WINDOW w AS (PARTITION BY parcelle_id ORDER BY ord)
+),
+superficies AS (
+    SELECT parcelle_id,
+           round((abs(sum(radians(lng_suiv - lng)
+                          * (2 + sin(radians(lat)) + sin(radians(lat_suiv)))))
+                  * power(6378137::float8, 2) / 2 / 10000)::numeric, 2) AS ha
+    FROM fermes
+    GROUP BY parcelle_id
+    HAVING count(*) >= 3
+),
+parcelles_g AS (
+    SELECT p.* FROM parcelles_f p {$condGeoStrict}
+),
+geoloc AS (
+    SELECT p.enqueteur_id,
+           count(*)                           AS nb_parcelles,
+           count(DISTINCT p.created_at::date) AS jours,
+           COALESCE(sum(p.nombre_pieds), 0)   AS pieds,
+           COALESCE(sum(sp.ha), 0)            AS superficie
+    FROM parcelles_g p
+    LEFT JOIN superficies sp ON sp.parcelle_id = p.id
+    GROUP BY p.enqueteur_id
+),
+menages_f AS (
+    SELECT m.*, {$enqEff} AS enq_eff
+    FROM menages m
+    LEFT JOIN col_unique cu ON cu.colline_id = m.colline_id
+    WHERE TRUE {$filtreColline} {$condM}
+),
+recensement AS (
+    SELECT enq_eff AS enqueteur_id,
+           COUNT(DISTINCT id) FILTER (WHERE source = 'pre_enregistre') AS pre_enregistres,
+           COUNT(DISTINCT id) FILTER (WHERE source = 'terrain')        AS nouveaux,
+           COUNT(DISTINCT id)                                          AS total_menages
+    FROM menages_f
+    GROUP BY 1
+),
+affectations AS (
+    SELECT DISTINCT cu.user_id AS enqueteur_id,
+           pr.nom AS province, cm.nom AS commune,
+           z.id AS zone_id, z.nom AS zone,
+           c.id AS colline_id, c.nom AS colline
+    FROM colline_user cu
+    JOIN collines  c  ON c.id  = cu.colline_id AND c.id IN (SELECT id FROM collines_ok)
+    JOIN zones     z  ON z.id  = c.zone_id
+    JOIN communes  cm ON cm.id = z.commune_id
+    JOIN provinces pr ON pr.id = cm.province_id
+    WHERE TRUE {$condAff}
+),
+territoires AS (
+    SELECT a.enqueteur_id,
+           string_agg(DISTINCT a.province, ', ' ORDER BY a.province) AS provinces,
+           string_agg(DISTINCT a.commune,  ', ' ORDER BY a.commune)  AS communes,
+           (SELECT string_agg(q.zone, ', ' ORDER BY q.zone)
+              FROM (SELECT DISTINCT b.zone_id, b.zone FROM affectations b
+                     WHERE b.enqueteur_id = a.enqueteur_id) q)       AS zones,
+           (SELECT string_agg(q.colline, ', ' ORDER BY q.colline)
+              FROM (SELECT DISTINCT b.colline_id, b.colline FROM affectations b
+                     WHERE b.enqueteur_id = a.enqueteur_id) q)       AS collines
+    FROM affectations a
+    GROUP BY a.enqueteur_id
+)
+SQL;
     }
 
     /**
@@ -1804,7 +1605,7 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
 
             foreach ($parcelles as $parcelle) {
                 $menage = $parcelle->menage;
-                $polygone = $parcelle->polygone;
+                $polygone = $this->polygoneDe($parcelle);
                 $estPolygone = is_array($polygone) && count($polygone) >= 3;
 
                 fputcsv($sortie, [
@@ -1853,208 +1654,188 @@ private function couleurKml(string $hexRrggbb, string $alphaHex = 'ff'): string
      * quand disponible), sinon Point.
      */
     public function kml(Request $request)
-{
-    $parcelles = $this->parcellesFiltrees($request)->get();
+    {
+        $parcelles = $this->parcellesFiltrees($request)->get();
 
-    $nomFichier = 'donnees_cartographiques_' . now()->format('Y-m-d_His') . '.kml';
+        $nomFichier = 'donnees_cartographiques_' . now()->format('Y-m-d_His') . '.kml';
 
-    $xml = new \SimpleXMLElement('<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2"></kml>');
-    $document = $xml->addChild('Document');
-    $document->addChild('name', 'Plantations de café géolocalisées — LNC Burundi');
+        $xml = new \SimpleXMLElement('<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2"></kml>');
+        $document = $xml->addChild('Document');
+        $document->addChild('name', 'Plantations de café géolocalisées — LNC Burundi');
 
-    // --- Styles par catégorie d'altitude, définis une seule fois et
-    // référencés par styleUrl sur chaque Placemark (plus léger que des
-    // styles en ligne, et donne une légende cohérente dans Google Earth) ---
-    $categories = [
-        ['id' => 'altitude-basse', 'hex' => '2ecc71'],
-        ['id' => 'altitude-moyenne', 'hex' => 'f1c40f'],
-        ['id' => 'altitude-haute', 'hex' => 'e67e22'],
-        ['id' => 'altitude-montagne', 'hex' => '8b4513'],
-        ['id' => 'altitude-inconnue', 'hex' => '95a5a6'],
-    ];
+        // Styles par catégorie d'altitude, définis une seule fois et
+        // référencés par styleUrl sur chaque Placemark.
+        $categories = [
+            ['id' => 'altitude-basse', 'hex' => '2ecc71'],
+            ['id' => 'altitude-moyenne', 'hex' => 'f1c40f'],
+            ['id' => 'altitude-haute', 'hex' => 'e67e22'],
+            ['id' => 'altitude-montagne', 'hex' => '8b4513'],
+            ['id' => 'altitude-inconnue', 'hex' => '95a5a6'],
+        ];
 
-    foreach ($categories as $categorie) {
-        $style = $document->addChild('Style');
-        $style->addAttribute('id', $categorie['id']);
+        foreach ($categories as $categorie) {
+            $style = $document->addChild('Style');
+            $style->addAttribute('id', $categorie['id']);
 
-        $iconStyle = $style->addChild('IconStyle');
-        $iconStyle->addChild('color', $this->couleurKml($categorie['hex']));
-        $iconStyle->addChild('scale', '1.1');
-        $iconStyle->addChild('Icon')->addChild('href', 'https://maps.google.com/mapfiles/kml/paddle/wht-blank.png');
+            $iconStyle = $style->addChild('IconStyle');
+            $iconStyle->addChild('color', $this->couleurKml($categorie['hex']));
+            $iconStyle->addChild('scale', '1.1');
+            $iconStyle->addChild('Icon')->addChild('href', 'https://maps.google.com/mapfiles/kml/paddle/wht-blank.png');
 
-        $lineStyle = $style->addChild('LineStyle');
-        $lineStyle->addChild('color', $this->couleurKml($categorie['hex']));
-        $lineStyle->addChild('width', '2');
+            $lineStyle = $style->addChild('LineStyle');
+            $lineStyle->addChild('color', $this->couleurKml($categorie['hex']));
+            $lineStyle->addChild('width', '2');
 
-        $polyStyle = $style->addChild('PolyStyle');
-        $polyStyle->addChild('color', $this->couleurKml($categorie['hex'], '99')); // semi-transparent
-    }
-
-    foreach ($parcelles as $parcelle) {
-        $menage = $parcelle->menage;
-        $placemark = $document->addChild('Placemark');
-        $nom = trim(($menage->prenom_chef_menage ?? '') . ' ' . ($menage->nom_chef_menage ?? ''));
-
-        $placemark->addChild('name', htmlspecialchars($nom));
-
-        $altitude = $this->altitudeParcelle($parcelle);
-        $categorie = $this->categorieAltitude($altitude);
-        $placemark->addChild('styleUrl', '#' . $categorie['id']);
-
-        $altitudeTexte = $altitude !== null ? round($altitude) . ' m' : 'non mesurée';
-        $superficieHa = $this->superficieHectares($parcelle->polygone);
-        $superficieTexte = $superficieHa !== null ? number_format($superficieHa, 2, ',', ' ') . ' ha' : 'non calculée';
-
-
-        $description = sprintf(
-            'Chef de ménage : %s | Code : %s | Province : %s | Commune : %s | Pieds de café : %s | Superficie : %s | État du verger : %s | Type : %s | Altitude : %s (%s)',
-            trim($menage->prenom_chef_menage . ' ' . $menage->nom_chef_menage),
-            $menage->code_menage,
-            $menage->colline?->zone?->commune?->province?->nom,
-            $menage->colline?->zone?->commune?->nom,
-            $parcelle->nombre_pieds ?? '—',
-            $superficieTexte,
-            $parcelle->etat_verger ?? '—',
-            $parcelle->type ?? '—',
-            $altitudeTexte,
-            $categorie['label'],
-        );
-        $placemark->addChild('description', htmlspecialchars($description));
-
-       $polygone = $parcelle->polygone;
-
-if (is_array($polygone) && count($polygone) >= 3) {
-
-    $polygon = $placemark->addChild('Polygon');
-
-    // Determine if the polygon has usable altitude values
-    $hasAltitude = collect($polygone)->every(function ($point) {
-        return isset($point['altitude'])
-            && is_numeric($point['altitude']);
-    });
-
-    if ($hasAltitude) {
-        // Google Earth: altitude is measured from sea level
-        $polygon->addChild('altitudeMode', 'absolute');
-    } else {
-        // Normal ground polygon
-        $polygon->addChild('altitudeMode', 'clampToGround');
-        $polygon->addChild('tessellate', '1');
-    }
-
-    $coordinates = [];
-
-    foreach ($polygone as $point) {
-
-        $longitude = (float) $point['longitude'];
-        $latitude  = (float) $point['latitude'];
-
-        if ($hasAltitude) {
-            $altitude = (float) $point['altitude'];
-
-            $coordinates[] = sprintf(
-                '%.7f,%.7f,%.3f',
-                $longitude,
-                $latitude,
-                $altitude
-            );
-        } else {
-            $coordinates[] = sprintf(
-                '%.7f,%.7f',
-                $longitude,
-                $latitude
-            );
+            $polyStyle = $style->addChild('PolyStyle');
+            $polyStyle->addChild('color', $this->couleurKml($categorie['hex'], '99')); // semi-transparent
         }
+
+        foreach ($parcelles as $parcelle) {
+            $menage = $parcelle->menage;
+            $polygone = $this->polygoneDe($parcelle);
+            $placemark = $document->addChild('Placemark');
+            $nom = trim(($menage->prenom_chef_menage ?? '') . ' ' . ($menage->nom_chef_menage ?? ''));
+
+            $placemark->addChild('name', htmlspecialchars($nom));
+
+            $altitude = $this->altitudeParcelle($parcelle);
+            $categorie = $this->categorieAltitude($altitude);
+            $placemark->addChild('styleUrl', '#' . $categorie['id']);
+
+            $altitudeTexte = $altitude !== null ? round($altitude) . ' m' : 'non mesurée';
+            $superficieHa = $this->superficieHectares($polygone);
+            $superficieTexte = $superficieHa !== null ? number_format($superficieHa, 2, ',', ' ') . ' ha' : 'non calculée';
+
+            $description = sprintf(
+                'Chef de ménage : %s | Code : %s | Province : %s | Commune : %s | Pieds de café : %s | Superficie : %s | État du verger : %s | Type : %s | Altitude : %s (%s)',
+                trim($menage->prenom_chef_menage . ' ' . $menage->nom_chef_menage),
+                $menage->code_menage,
+                $menage->colline?->zone?->commune?->province?->nom,
+                $menage->colline?->zone?->commune?->nom,
+                $parcelle->nombre_pieds ?? '—',
+                $superficieTexte,
+                $parcelle->etat_verger ?? '—',
+                $parcelle->type ?? '—',
+                $altitudeTexte,
+                $categorie['label'],
+            );
+            $placemark->addChild('description', htmlspecialchars($description));
+
+            if (is_array($polygone) && count($polygone) >= 3) {
+                $polygon = $placemark->addChild('Polygon');
+
+                // Le polygone a-t-il une altitude exploitable sur tous les sommets ?
+                $hasAltitude = collect($polygone)->every(
+                    fn ($point) => isset($point['altitude']) && is_numeric($point['altitude'])
+                );
+
+                if ($hasAltitude) {
+                    // Google Earth : altitude mesurée depuis le niveau de la mer
+                    $polygon->addChild('altitudeMode', 'absolute');
+                } else {
+                    $polygon->addChild('altitudeMode', 'clampToGround');
+                    $polygon->addChild('tessellate', '1');
+                }
+
+                $coordinates = [];
+                foreach ($polygone as $point) {
+                    $longitude = (float) $point['longitude'];
+                    $latitude = (float) $point['latitude'];
+
+                    $coordinates[] = $hasAltitude
+                        ? sprintf('%.7f,%.7f,%.3f', $longitude, $latitude, (float) $point['altitude'])
+                        : sprintf('%.7f,%.7f', $longitude, $latitude);
+                }
+
+                // Fermeture du LinearRing
+                $coordinates[] = $coordinates[0];
+
+                $outerBoundary = $polygon->addChild('outerBoundaryIs');
+                $linearRing = $outerBoundary->addChild('LinearRing');
+                $linearRing->addChild('coordinates', implode(' ', $coordinates));
+            } elseif ($parcelle->latitude !== null && $parcelle->longitude !== null) {
+                $point = $placemark->addChild('Point');
+
+                if ($parcelle->altitude !== null) {
+                    $point->addChild('extrude', '1');
+                    $point->addChild('altitudeMode', 'absolute');
+                    $point->addChild('coordinates', "{$parcelle->longitude},{$parcelle->latitude},{$parcelle->altitude}");
+                } else {
+                    $point->addChild('altitudeMode', 'clampToGround');
+                    $point->addChild('coordinates', "{$parcelle->longitude},{$parcelle->latitude}");
+                }
+            }
+        }
+
+        return response($xml->asXML(), 200, [
+            'Content-Type' => 'application/vnd.google-earth.kml+xml',
+            'Content-Disposition' => "attachment; filename=\"{$nomFichier}\"",
+        ]);
     }
-
-    // Close LinearRing
-    $coordinates[] = $coordinates[0];
-
-    $outerBoundary = $polygon->addChild('outerBoundaryIs');
-    $linearRing = $outerBoundary->addChild('LinearRing');
-
-    $linearRing->addChild(
-        'coordinates',
-        implode(' ', $coordinates)
-    );
-}
- elseif ($parcelle->latitude !== null && $parcelle->longitude !== null) {
-    $point = $placemark->addChild('Point');
-
-    if ($parcelle->altitude !== null) {
-        $point->addChild('extrude', '1');
-        $point->addChild('altitudeMode', 'absolute');
-        $point->addChild('coordinates', "{$parcelle->longitude},{$parcelle->latitude},{$parcelle->altitude}");
-    } else {
-        $point->addChild('altitudeMode', 'clampToGround');
-        $point->addChild('coordinates', "{$parcelle->longitude},{$parcelle->latitude}");
-    }
-}
-    }
-
-    return response($xml->asXML(), 200, [
-        'Content-Type' => 'application/vnd.google-earth.kml+xml',
-        'Content-Disposition' => "attachment; filename=\"{$nomFichier}\"",
-    ]);
-}
 
     /**
      * Données géographiques — GeoJSON complet, pour SIG (QGIS) et
      * cartes web. Polygone si capturé (altitude par sommet quand
      * disponible), sinon Point.
      */
-   public function geojson(Request $request)
-{
-    $parcelles = $this->parcellesFiltrees($request)->get();
+    public function geojson(Request $request)
+    {
+        $parcelles = $this->parcellesFiltrees($request)->get();
 
-    $featureCollection = [
-        'type' => 'FeatureCollection',
-        'features' => $parcelles->map(function (Parcelle $parcelle) {
-            $menage = $parcelle->menage;
-            $altitude = $this->altitudeParcelle($parcelle);
-            $categorie = $this->categorieAltitude($altitude);
-            $couleurHex = '#' . $categorie['hex'];
-            $estPolygone = $this->geometrieParcelle($parcelle)['type'] === 'Polygon';
+        $featureCollection = [
+            'type' => 'FeatureCollection',
+            'features' => $parcelles->map(function (Parcelle $parcelle) {
+                $menage = $parcelle->menage;
+                $altitude = $this->altitudeParcelle($parcelle);
+                $categorie = $this->categorieAltitude($altitude);
+                $couleurHex = '#' . $categorie['hex'];
+                $geometrie = $this->geometrieParcelle($parcelle);
+                $estPolygone = $geometrie['type'] === 'Polygon';
 
-            $proprietesStyle = $estPolygone
-                ? ['stroke' => $couleurHex, 'stroke-width' => 2, 'stroke-opacity' => 1, 'fill' => $couleurHex, 'fill-opacity' => 0.4]
-                : ['marker-color' => $couleurHex, 'marker-symbol' => 'circle'];
+                $proprietesStyle = $estPolygone
+                    ? ['stroke' => $couleurHex, 'stroke-width' => 2, 'stroke-opacity' => 1, 'fill' => $couleurHex, 'fill-opacity' => 0.4]
+                    : ['marker-color' => $couleurHex, 'marker-symbol' => 'circle'];
 
-            return [
-                'type' => 'Feature',
-                'geometry' => $this->geometrieParcelle($parcelle),
-                'properties' => array_merge([
-                    'code_menage' => $menage->code_menage,
-                    'chef_menage' => trim($menage->prenom_chef_menage . ' ' . $menage->nom_chef_menage),
-                    'type_menage' => $menage->type_menage,
-                    'province' => $menage->colline?->zone?->commune?->province?->nom,
-                    'commune' => $menage->colline?->zone?->commune?->nom,
-                    'zone' => $menage->colline?->zone?->nom,
-                    'colline' => $menage->colline?->nom,
-                    'enqueteur' => $menage->enqueteur?->name,
-                    'nombre_pieds' => $parcelle->nombre_pieds,
-                    'superficie_ha' => $this->superficieHectares($parcelle->polygone),
-                    'etat_verger' => $parcelle->etat_verger,
-                    'type' => $parcelle->type ?? '—',
-                    'altitude' => $altitude,
-                    'categorie_altitude' => $categorie['label'],
-                    'annee_mise_en_place' => $parcelle->annee_mise_en_place,
-                    'mode_acquisition' => $parcelle->mode_acquisition,
-                    'date_geolocalisation' => $parcelle->created_at->format('Y-m-d'),
-                ], $proprietesStyle),
-            ];
-        })->values(),
-    ];
+                return [
+                    'type' => 'Feature',
+                    'geometry' => $geometrie,
+                    'properties' => array_merge([
+                        'code_menage' => $menage->code_menage,
+                        'chef_menage' => trim($menage->prenom_chef_menage . ' ' . $menage->nom_chef_menage),
+                        'type_menage' => $menage->type_menage,
+                        'province' => $menage->colline?->zone?->commune?->province?->nom,
+                        'commune' => $menage->colline?->zone?->commune?->nom,
+                        'zone' => $menage->colline?->zone?->nom,
+                        'colline' => $menage->colline?->nom,
+                        'enqueteur' => $menage->enqueteur?->name,
+                        'nombre_pieds' => $parcelle->nombre_pieds,
+                        'superficie_ha' => $this->superficieHectares($this->polygoneDe($parcelle)),
+                        'etat_verger' => $parcelle->etat_verger,
+                        'type' => $parcelle->type ?? '—',
+                        'altitude' => $altitude,
+                        'categorie_altitude' => $categorie['label'],
+                        'annee_mise_en_place' => $parcelle->annee_mise_en_place,
+                        'mode_acquisition' => $parcelle->mode_acquisition,
+                        'date_geolocalisation' => $parcelle->created_at->format('Y-m-d'),
+                    ], $proprietesStyle),
+                ];
+            })->values(),
+        ];
 
-    $nomFichier = 'donnees_geographiques_' . now()->format('Y-m-d_His') . '.geojson';
+        $nomFichier = 'donnees_geographiques_' . now()->format('Y-m-d_His') . '.geojson';
 
-    return response()->json($featureCollection)
-        ->header('Content-Disposition', "attachment; filename=\"{$nomFichier}\"");
-}
+        return response()->json($featureCollection)
+            ->header('Content-Disposition', "attachment; filename=\"{$nomFichier}\"");
+    }
 
-
+    /**
+     * Superficie en hectares d'un polygone (formule sphérique, rayon WGS84).
+     * Accepte un tableau ou la valeur brute stockée (y compris double encodage).
+     */
     private function superficieHectares(mixed $polygone): ?float
     {
+        $polygone = $this->normaliserPolygone($polygone);
+
         if (! is_array($polygone) || count($polygone) < 3) {
             return null;
         }
